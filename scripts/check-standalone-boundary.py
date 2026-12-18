@@ -13,7 +13,8 @@ TOP_FILES = {
 }
 PACKAGES = {"auth", "basispoints", "gateway", "proxy", "retryafter", "sanitize"}
 DOCS = {"USAGE.md", "BPS-PROTOCOL-DIAGNOSTIC.md"}
-SCRIPTS = {"package.sh", "check-standalone-boundary.py"}
+FORMAL = {"Admission.tla", "Admission.cfg", "StartRate.tla", "StartRate.cfg", "README.md"}
+SCRIPTS = {"package.sh", "check-standalone-boundary.py", "check-tla.py"}
 PRIVATE_IMPORTS = (
     "github.com/router-for-me/CLIProxyAPI",
     "/cpa-plugin/", "/internal/gatewaywire", "/internal/stateprobe",
@@ -33,6 +34,8 @@ def allowed(path):
         return parts[2].endswith(".go")
     if len(parts) == 2 and parts[0] == "docs":
         return parts[1] in DOCS
+    if len(parts) == 2 and parts[0] == "formal":
+        return parts[1] in FORMAL
     if len(parts) == 2 and parts[0] == "scripts":
         return parts[1] in SCRIPTS
     return False

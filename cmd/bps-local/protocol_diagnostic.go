@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strings"
@@ -22,9 +23,9 @@ type protocolDiagnosticFlags struct {
 
 func registerProtocolDiagnosticFlags(fs *flag.FlagSet) *protocolDiagnosticFlags {
 	options := &protocolDiagnosticFlags{}
-	fs.BoolVar(&options.Enabled, "protocol-diagnostic", false, "observe two short BPS WebSocket requests through the explicit proxy, then exit")
+	fs.BoolVar(&options.Enabled, "protocol-diagnostic", false, "observe up to two short BPS WebSocket requests through the explicit proxy, then exit")
 	fs.StringVar(&options.Model, "diagnostic-model", "gpt-6-astra", "requested model for the protocol diagnostic")
-	fs.StringVar(&options.Effort, "diagnostic-effort", "medium", "requested reasoning effort: none, low, medium, high, xhigh; GPT-6.2 Astra/Sol also accept max")
+	fs.StringVar(&options.Effort, "diagnostic-effort", "medium", "requested reasoning effort: none, low, medium, high, xhigh")
 	fs.StringVar(&options.Output, "diagnostic-output", "bps-protocol-diagnostic.json", "new diagnostic JSON report path; existing files are never overwritten")
 	return options
 }
@@ -49,6 +50,9 @@ func validateProtocolDiagnosticFlags(options *protocolDiagnosticFlags, other pro
 	if strings.TrimSpace(options.Output) == "" {
 		return errors.New("--diagnostic-output must specify a new report file")
 	}
+	if strings.EqualFold(strings.TrimSpace(options.Effort), "max") {
+		return errors.New("--diagnostic-effort max is unsupported; choose none, low, medium, high, or xhigh")
+	}
 	if strings.TrimSpace(other.ProxyURL) == "" {
 		return errors.New("--protocol-diagnostic requires --proxy or BPS_LOCAL_PROXY; direct connections are disabled")
 	}
@@ -65,19 +69,21 @@ func validateProtocolDiagnosticFlags(options *protocolDiagnosticFlags, other pro
 }
 
 func runProtocolDiagnosticCLI(ctx context.Context, cfg proxy.Config, store proxy.CredentialSource, options *protocolDiagnosticFlags) error {
-	// Refuse an existing report before sending requests. O_EXCL below also closes
-	// the race with another process creating the path during the diagnostic.
-	if _, err := os.Lstat(options.Output); err == nil {
-		return errors.New("diagnostic output already exists; choose a new --diagnostic-output path")
-	} else if !os.IsNotExist(err) {
-		return errors.New("diagnostic output path cannot be inspected")
+	file, err := createProtocolDiagnosticReport(options.Output)
+	if err != nil {
+		return err
 	}
 
 	report, runErr := proxy.RunProtocolDiagnostic(ctx, cfg, store, proxy.ProtocolDiagnosticOptions{
 		Model: options.Model, ReasoningEffort: options.Effort,
 	})
-	if err := saveProtocolDiagnosticReport(options.Output, report); err != nil {
-		return err
+	writeErr := writeProtocolDiagnosticReport(file, report)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return errors.New("protocol diagnostic report could not be closed successfully")
 	}
 	fmt.Printf("Protocol diagnostic report: %s\n仅观测，不改变账号状态\n", options.Output)
 	if runErr != nil {
@@ -88,25 +94,25 @@ func runProtocolDiagnosticCLI(ctx context.Context, cfg proxy.Config, store proxy
 	return nil
 }
 
-func saveProtocolDiagnosticReport(path string, report any) error {
+func createProtocolDiagnosticReport(path string) (*os.File, error) {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return nil, errors.New("diagnostic output already exists; choose a new --diagnostic-output path")
+		}
+		return nil, errors.New("protocol diagnostic report could not be created")
+	}
+	return file, nil
+}
+
+func writeProtocolDiagnosticReport(file io.Writer, report any) error {
 	raw, err := json.MarshalIndent(report, "", "  ")
 	if err != nil {
 		return errors.New("protocol diagnostic report could not be encoded")
 	}
 	raw = append(raw, '\n')
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		if os.IsExist(err) {
-			return errors.New("diagnostic output already exists; choose a new --diagnostic-output path")
-		}
-		return errors.New("protocol diagnostic report could not be created")
-	}
-	if _, err := file.Write(raw); err != nil {
-		_ = file.Close()
+	if n, err := file.Write(raw); err != nil || n != len(raw) {
 		return errors.New("protocol diagnostic report could not be written completely")
-	}
-	if err := file.Close(); err != nil {
-		return errors.New("protocol diagnostic report could not be closed successfully")
 	}
 	return nil
 }

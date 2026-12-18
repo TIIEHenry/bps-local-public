@@ -2,6 +2,7 @@ package sanitize
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 )
 
@@ -155,6 +156,74 @@ func TestLeavesValidToolChoiceAlone(t *testing.T) {
 	}
 	if report.ForcedToolChoice != "" {
 		t.Fatalf("tool_choice should be untouched, got %q", report.ForcedToolChoice)
+	}
+}
+
+func TestToolChoiceUsesExactHostedType(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		kind  string
+		tool  string
+		tools bool
+		auto  bool
+	}{
+		{"client function substring", "function", "local_web_search", true, false},
+		{"client function exact name", "function", "web_search", true, false},
+		{"client custom exact name", "custom", "image_generation", true, false},
+		{"client namespace exact name", "namespace", "file_search", true, false},
+		{"unknown type", "web_search_local", "web_search", true, false},
+		{"legacy name substring", "", "local_image_generation", true, false},
+		{"legacy exact hosted name", "", "image_generation", true, true},
+		{"versioned hosted type", " WEB_SEARCH_PREVIEW_2025_03_11 ", "ignored", true, true},
+		{"hosted choice alone", "web_search", "", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(`{"model":"test","input":"fixture"}`)
+			if tc.tools {
+				raw = body(t,
+					map[string]any{"type": "function", "name": "web_search"},
+					map[string]any{"type": "web_search"},
+				)
+			}
+			choice := map[string]any{}
+			if tc.kind != "" {
+				choice["type"] = tc.kind
+			}
+			if tc.tool != "" {
+				choice["name"] = tc.tool
+			}
+			raw, err := setChoice(raw, choice)
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, report, err := Apply(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(out, &doc); err != nil {
+				t.Fatal(err)
+			}
+			var want any = choice
+			forced := ""
+			if tc.auto {
+				want, forced = "auto", "auto"
+			}
+			if !reflect.DeepEqual(doc["tool_choice"], want) || report.ForcedToolChoice != forced {
+				t.Fatalf("tool_choice = %v, forced = %q, want %v and %q", doc["tool_choice"], report.ForcedToolChoice, want, forced)
+			}
+			if tc.tools {
+				var kept struct {
+					Tools []struct{ Type, Name string }
+				}
+				if err := json.Unmarshal(out, &kept); err != nil {
+					t.Fatal(err)
+				}
+				if len(kept.Tools) != 1 || kept.Tools[0].Type != "function" || kept.Tools[0].Name != "web_search" {
+					t.Fatalf("expected the client function named web_search to remain: %s", out)
+				}
+			}
+		})
 	}
 }
 

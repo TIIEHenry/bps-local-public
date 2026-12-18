@@ -12,7 +12,7 @@ const maxEnvelopeBytes = 1 << 20
 
 // decodeTransportCode unwraps common model formatting without evaluating code.
 // Each layer must contain one complete JSON value; ambiguous batches are rejected.
-func decodeTransportCode(value any) (object, error) {
+func decodeTransportCode(value any, catalog map[string]tool) (object, error) {
 	original := value
 	for depth := 0; depth < 4; depth++ {
 		if item, ok := value.(object); ok && item != nil {
@@ -47,6 +47,9 @@ func decodeTransportCode(value any) (object, error) {
 				value = decoded
 				continue
 			}
+		}
+		if envelope, ok := recoverTransportEnvelope(raw, catalog); ok {
+			return envelope, nil
 		}
 		break
 	}
@@ -120,9 +123,9 @@ func jsonFailureKind(raw string, syntax *json.SyntaxError) string {
 	}
 }
 
-func decodeTransportEnvelope(value any) (object, error) {
+func decodeTransportEnvelope(value any, catalog map[string]tool) (object, error) {
 	for depth := 0; depth < 3; depth++ {
-		envelope, err := decodeTransportCode(value)
+		envelope, err := decodeTransportCode(value, catalog)
 		if err != nil {
 			return nil, err
 		}
@@ -153,66 +156,40 @@ func decodeTransportEnvelope(value any) (object, error) {
 	return nil, fmt.Errorf("basispoints tool transport exceeds two nested wrappers")
 }
 
-var embeddedToolCall = regexp.MustCompile(`(?:^|\s)(?:await\s+|return\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(`)
+var wrappedToolCall = regexp.MustCompile(`^(?:(?:await|return)\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*\(`)
 
-// recoverTransportEnvelope finds one unambiguous catalog envelope embedded in
-// a short wrapper such as `functions.exec({"cmd":["pwd"]})`. It only parses
-// JSON and checks exact catalog names; it never evaluates the surrounding text.
-func recoverTransportEnvelope(value any, catalog map[string]tool) (object, bool) {
-	raw, ok := value.(string)
-	if !ok || len(raw) > maxEnvelopeBytes {
+// recoverTransportEnvelope parses a single catalog call with one JSON object
+// argument. Consuming the whole expression excludes additional calls and code.
+func recoverTransportEnvelope(raw string, catalog map[string]tool) (object, bool) {
+	match := wrappedToolCall.FindStringSubmatch(raw)
+	if match == nil {
 		return nil, false
 	}
-	if match := embeddedToolCall.FindStringSubmatch(raw); len(match) == 2 {
-		if _, known := catalog[match[1]]; !known {
-			if _, known = catalog[strings.TrimPrefix(match[1], "functions.")]; !known {
-				return nil, false
-			}
-		}
-		start := strings.Index(raw, "(")
-		if start >= 0 {
-			if envelope, _, ok := decodeLeadingObject(raw[start+1:]); ok {
-				return envelope, true
-			}
-		}
+	name := match[1]
+	info, known := catalog[name]
+	if !known {
+		name = strings.TrimPrefix(name, "functions.")
+		info, known = catalog[name]
 	}
-	var found object
-	for i := 0; i < len(raw); i++ {
-		if raw[i] != '{' {
-			continue
-		}
-		candidate, end, ok := decodeLeadingObject(raw[i:])
-		if !ok {
-			continue
-		}
-		name, _ := envelopeName(candidate)
-		if _, known := catalog[name]; !known {
-			if _, known = catalog[strings.TrimPrefix(name, "functions.")]; !known {
-				i += end - 1
-				continue
-			}
-		}
-		if found != nil {
-			return nil, false
-		}
-		found = candidate
-		i += end - 1
+	if !known {
+		return nil, false
 	}
-	return found, found != nil
-}
-
-func decodeLeadingObject(raw string) (object, int, bool) {
-	decoder := json.NewDecoder(strings.NewReader(raw))
-	decoder.UseNumber()
-	var value any
-	if decoder.Decode(&value) != nil {
-		return nil, 0, false
+	argument := strings.TrimSpace(strings.TrimSuffix(raw[len(match[0]):], ";"))
+	if !strings.HasSuffix(argument, ")") {
+		return nil, false
 	}
-	item, ok := value.(object)
-	if !ok || item == nil {
-		return nil, 0, false
+	value, _ := decodeEnvelopeValue(argument[:len(argument)-1])
+	args, ok := value.(object)
+	if !ok || args == nil {
+		return nil, false
 	}
-	return item, int(decoder.InputOffset()), true
+	if info.Kind == "custom" {
+		// Custom tools take text. Preserve the explicit custom envelope when
+		// it identifies the same tool as the wrapper.
+		target, err := envelopeName(args)
+		return args, err == nil && target == name
+	}
+	return object{"name": name, "arguments": args}, true
 }
 
 func envelopeName(envelope object) (string, error) {

@@ -1,6 +1,9 @@
 package basispoints
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
 
 // Only known reasoning metadata can be consumed locally. Other configuration
 // changes need explicit translation rather than being silently discarded.
@@ -26,9 +29,11 @@ func historyConfigurationEffort(item object) (string, error) {
 	if !ok || effort == "" {
 		return "", fmt.Errorf("history configuration requires reasoning effort")
 	}
-	// Validate the historical vocabulary without applying the old model's
-	// downgrade mapping. The effective request model normalizes it once, after
-	// current-vs-historical precedence has been resolved in PrepareWithOptions.
+	// An earlier request could record max. The current model validates the
+	// selected effort after top-level and historical precedence is resolved.
+	if strings.EqualFold(strings.TrimSpace(effort), "max") {
+		return effort, nil
+	}
 	if _, err := NormalizeEffort(effort); err != nil {
 		return "", err
 	}

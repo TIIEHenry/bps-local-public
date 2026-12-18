@@ -11,7 +11,7 @@ import (
 
 func TestGPT62ProtocolDiagnosticEffort(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
-		for _, tc := range []struct{ requested, wire string }{{"max", "max"}, {"none", "low"}} {
+		for _, tc := range []struct{ requested, wire string }{{"xhigh", "xhigh"}, {"none", "low"}} {
 			t.Run(model+"/"+tc.requested, func(t *testing.T) {
 				var shots atomic.Int32
 				upstream := wsMock(t, func(ctx context.Context, conn *websocket.Conn, request map[string]any, _ *http.Request) {
@@ -38,6 +38,8 @@ func TestGPT62ProtocolDiagnosticUnsupportedEffort(t *testing.T) {
 	for _, options := range []ProtocolDiagnosticOptions{
 		{Model: "gpt-6.2-sol", ReasoningEffort: "ultra"},
 		{Model: "gpt-6.2-astra", ReasoningEffort: "ultra"},
+		{Model: "gpt-6.2-sol", ReasoningEffort: "max"},
+		{Model: "gpt-6.2-astra", ReasoningEffort: " MAX "},
 		{Model: "gpt-6-astra", ReasoningEffort: "max"},
 		{Model: "unknown-model", ReasoningEffort: "max"},
 	} {

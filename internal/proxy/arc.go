@@ -27,26 +27,84 @@ func arcTextOnly(raw []byte) bool {
 	if json.Unmarshal(raw, &d) != nil || len(d.Tools) > 0 {
 		return false
 	}
-	var text string
-	if json.Unmarshal(d.Input, &text) == nil {
-		return true
+	_, ok := arcUserText(d.Input)
+	return ok
+}
+
+// arcUserText checks every message's content and extracts the latest user turn
+// for task-title. The client may send plain strings or typed text parts.
+func arcUserText(input json.RawMessage) (string, bool) {
+	input = bytes.TrimSpace(input)
+	if len(input) == 0 {
+		return "", false
+	}
+	if input[0] == '"' {
+		return arcMessageText(input)
 	}
 	var items []struct {
-		Type string `json:"type"`
-		Role string `json:"role"`
+		Type    string          `json:"type"`
+		Role    string          `json:"role"`
+		Content json.RawMessage `json:"content"`
 	}
-	if json.Unmarshal(d.Input, &items) != nil {
-		return false
+	if input[0] != '[' || json.Unmarshal(input, &items) != nil {
+		return "", false
 	}
-	for _, x := range items {
-		if x.Type != "" && x.Type != "message" {
-			return false
+	var userText string
+	for _, item := range items {
+		if item.Type != "" && item.Type != "message" {
+			return "", false
 		}
-		if x.Role != "user" && x.Role != "assistant" && x.Role != "developer" && x.Role != "system" {
-			return false
+		switch item.Role {
+		case "user", "assistant", "developer", "system":
+		default:
+			return "", false
+		}
+		text, ok := arcMessageText(item.Content)
+		if !ok {
+			return "", false
+		}
+		if item.Role == "user" {
+			userText = text
 		}
 	}
-	return true
+	return userText, true
+}
+
+func arcMessageText(content json.RawMessage) (string, bool) {
+	var value any
+	if json.Unmarshal(content, &value) != nil {
+		return "", false
+	}
+	if text, ok := value.(string); ok {
+		return text, true
+	}
+	parts, ok := value.([]any)
+	if !ok {
+		return "", false
+	}
+	texts := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		if text, ok := raw.(string); ok {
+			texts = append(texts, text)
+			continue
+		}
+		part, _ := raw.(map[string]any)
+		text, ok := part["text"].(string)
+		switch part["type"] {
+		case "input_text", "output_text", "text":
+		case "refusal":
+			if refusal, hasRefusal := part["refusal"].(string); hasRefusal {
+				text, ok = refusal, true
+			}
+		default:
+			return "", false
+		}
+		if !ok {
+			return "", false
+		}
+		texts = append(texts, text)
+	}
+	return strings.Join(texts, "\n"), true
 }
 
 type arcSession struct {
@@ -75,6 +133,20 @@ type arcBody struct {
 func (b *arcBody) Close() error { err := b.ReadCloser.Close(); b.session.Close(); return err }
 
 func (s *Server) openARCUpstream(ctx context.Context, body []byte, token, account string) (io.ReadCloser, error) {
+	// Task-title shares the exact task ID used by the prepared generation request.
+	var doc struct {
+		Metadata struct {
+			Task string `json:"task_id"`
+		} `json:"metadata"`
+		Input json.RawMessage `json:"input"`
+	}
+	if json.Unmarshal(body, &doc) != nil || doc.Metadata.Task == "" {
+		return nil, fmt.Errorf("ARC invalid prepared generation request")
+	}
+	userText, ok := arcUserText(doc.Input)
+	if !ok {
+		return nil, fmt.Errorf("ARC invalid prepared generation request")
+	}
 	// Isolate newly issued cookies and connections to this request/account.
 	clone := *s
 	clone.cfg.ARCTextSession = false
@@ -82,7 +154,7 @@ func (s *Server) openARCUpstream(ctx context.Context, body []byte, token, accoun
 	jar, _ := cookiejar.New(nil)
 	client.Jar = jar
 	clone.client = &client
-	session, err := clone.startARC(ctx, body, token, account)
+	session, err := clone.startARC(ctx, doc.Metadata.Task, userText, token, account)
 	if err != nil {
 		return nil, err
 	}
@@ -183,7 +255,7 @@ func validARCExecutorID(id string) bool {
 	}
 	return true
 }
-func (s *Server) startARC(parent context.Context, body []byte, token, account string) (a *arcSession, err error) {
+func (s *Server) startARC(parent context.Context, taskID, userText, token, account string) (a *arcSession, err error) {
 	ctx, cancel := context.WithCancel(parent)
 	a = &arcSession{ctx: ctx, cancel: cancel}
 	defer func() {
@@ -346,34 +418,8 @@ func (s *Server) startARC(parent context.Context, body []byte, token, account st
 			}
 		}
 	}()
-	// Task-title shares the exact task ID used by the prepared generation request.
-	var doc struct {
-		Metadata struct {
-			Task string `json:"task_id"`
-		} `json:"metadata"`
-		Input []struct {
-			Role    string `json:"role"`
-			Content []struct {
-				Text string `json:"text"`
-			} `json:"content"`
-		} `json:"input"`
-	}
-	if json.Unmarshal(body, &doc) != nil {
-		err = fmt.Errorf("ARC invalid prepared generation request")
-		return
-	}
-	userText := ""
-	for _, m := range doc.Input {
-		if m.Role == "user" {
-			parts := []string{}
-			for _, c := range m.Content {
-				parts = append(parts, c.Text)
-			}
-			userText = strings.Join(parts, "\n")
-		}
-	}
 	var title map[string]json.RawMessage
-	if err = s.arcHTTP(ctx, "POST", "task-title", map[string]any{"task_id": doc.Metadata.Task, "locale": "zh-CN", "user_message": userText}, token, account, &title); err != nil {
+	if err = s.arcHTTP(ctx, "POST", "task-title", map[string]any{"task_id": taskID, "locale": "zh-CN", "user_message": userText}, token, account, &title); err != nil {
 		return
 	}
 	return a, nil

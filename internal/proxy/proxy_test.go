@@ -9,9 +9,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/sunboyzoey/GPT-BPS/internal/auth"
 )
 
@@ -95,13 +97,45 @@ func basicBody() string {
 		`"reasoning":{"effort":"low"}}`
 }
 
+func TestSSEHeadersFlushBeforeGenerationOutput(t *testing.T) {
+	release := make(chan struct{})
+	up := wsMock(t, func(ctx context.Context, c *websocket.Conn, _ map[string]any, _ *http.Request) {
+		select {
+		case <-release:
+			completeWS(t, ctx, c, []any{})
+		case <-ctx.Done():
+		}
+	})
+	server := httptest.NewServer(wsBridge(t, up, nil).Handler())
+	defer server.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = time.Second
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+	res, err := client.Post(server.URL+"/v1/responses", "application/json", strings.NewReader(basicBody()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK || res.Header.Get("Content-Type") != "text/event-stream" {
+		t.Fatalf("unexpected response %s %v", res.Status, res.Header)
+	}
+	unblock()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || !strings.Contains(string(body), "response.completed") {
+		t.Fatalf("stream ended with %v and %s", err, body)
+	}
+}
+
 // The bridge must send the ChatGPT auth headers Basispoints requires.
 func TestSendsRequiredUpstreamHeaders(t *testing.T) {
 	var got http.Header
 	srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
 	})
 
 	rec := postResponses(t, srv.Handler(), basicBody())
@@ -131,7 +165,7 @@ func TestStripsWebSearchBeforeForwarding(t *testing.T) {
 	srv, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		upstreamBody, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
 	})
 
 	inbound := `{"model":"gpt-6-astra","stream":true,` +

@@ -172,11 +172,31 @@ func (s *Store) expiringSoon() bool {
 	return time.Until(s.expiresAt) < 5*time.Minute
 }
 
-// Expiry reports the access-token expiry as read from the JWT, if present.
+// Expiry reports the effective access-token expiry, if known.
 func (s *Store) Expiry() time.Time {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.expiresAt
+}
+
+// CredentialMetadata contains local file metadata and decoded, unverified JWT claims.
+type CredentialMetadata struct {
+	AccountID string
+	Plan      string
+	ExpiresAt time.Time
+	TokenDiagnostics
+}
+
+// Metadata returns information from the loaded file even when its token has expired.
+func (s *Store) Metadata() CredentialMetadata {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return CredentialMetadata{
+		AccountID:        s.tokens.AccountID,
+		Plan:             PlanType(s.tokens.AccessToken),
+		ExpiresAt:        s.expiresAt,
+		TokenDiagnostics: InspectToken(s.tokens.AccessToken),
+	}
 }
 
 // AccountIDFromToken recovers the ChatGPT account id from an id_token when the

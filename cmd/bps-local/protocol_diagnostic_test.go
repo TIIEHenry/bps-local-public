@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -98,10 +99,28 @@ func TestProtocolDiagnosticProxyValidation(t *testing.T) {
 	}
 }
 
-func TestSaveProtocolDiagnosticReport(t *testing.T) {
+func TestProtocolDiagnosticCLIRejectsMax(t *testing.T) {
+	for _, model := range []string{"gpt-6-astra", "gpt-6.2-astra", "gpt-6.2-sol", "custom"} {
+		for _, effort := range []string{"max", " MAX "} {
+			options := &protocolDiagnosticFlags{Model: model, Effort: effort, Output: "report.json"}
+			conflicts := protocolDiagnosticConflicts{Transport: "ws", ProxyURL: "http://127.0.0.1:7890"}
+			err := validateProtocolDiagnosticFlags(options, conflicts)
+			if err == nil || !strings.Contains(err.Error(), "--diagnostic-effort max") {
+				t.Fatalf("%s with effort %q: want an explicit diagnostic-effort error, got %v", model, effort, err)
+			}
+		}
+	}
+}
+
+func TestWriteProtocolDiagnosticReport(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "report.json")
-	if err := saveProtocolDiagnosticReport(path, map[string]any{"version": 1, "quality_assessment": "not_assessed"}); err != nil {
+	file, err := createProtocolDiagnosticReport(path)
+	if err != nil {
 		t.Fatal(err)
+	}
+	writeErr := writeProtocolDiagnosticReport(file, map[string]any{"version": 1, "quality_assessment": "not_assessed"})
+	if closeErr := file.Close(); writeErr != nil || closeErr != nil {
+		t.Fatalf("write report: %v, close report: %v", writeErr, closeErr)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -119,13 +138,14 @@ func TestSaveProtocolDiagnosticReport(t *testing.T) {
 	}
 }
 
-func TestSaveProtocolDiagnosticReportRefusesExistingFile(t *testing.T) {
+func TestCreateProtocolDiagnosticReportRefusesExistingFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "oauth.json")
 	original := []byte("existing private OAuth data")
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := saveProtocolDiagnosticReport(path, map[string]bool{"replaced": true}); err == nil {
+	if file, err := createProtocolDiagnosticReport(path); err == nil {
+		_ = file.Close()
 		t.Fatal("existing OAuth file was accepted as output")
 	}
 	after, err := os.ReadFile(path)
@@ -137,14 +157,15 @@ func TestSaveProtocolDiagnosticReportRefusesExistingFile(t *testing.T) {
 	}
 }
 
-func TestSaveProtocolDiagnosticReportRefusesSymlink(t *testing.T) {
+func TestCreateProtocolDiagnosticReportRefusesSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "missing-target.json")
 	path := filepath.Join(dir, "report.json")
 	if err := os.Symlink(target, path); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
-	if err := saveProtocolDiagnosticReport(path, map[string]bool{"written": true}); err == nil {
+	if file, err := createProtocolDiagnosticReport(path); err == nil {
+		_ = file.Close()
 		t.Fatal("symlink output was accepted")
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
@@ -152,24 +173,32 @@ func TestSaveProtocolDiagnosticReportRefusesSymlink(t *testing.T) {
 	}
 }
 
-func TestSaveProtocolDiagnosticReportEncodingFailure(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "report.json")
-	if err := saveProtocolDiagnosticReport(path, make(chan int)); err == nil {
+func TestWriteProtocolDiagnosticReportEncodingFailure(t *testing.T) {
+	var report bytes.Buffer
+	if err := writeProtocolDiagnosticReport(&report, make(chan int)); err == nil {
 		t.Fatal("unsupported JSON value was accepted")
 	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatalf("encoding failure created output: %v", err)
+	if report.Len() != 0 {
+		t.Fatal("encoding failure wrote output")
 	}
 }
 
 type unusedDiagnosticCredentials struct{}
 
 func (unusedDiagnosticCredentials) Credentials() (string, string, error) {
-	panic("existing output must be rejected before reading credentials or sending requests")
+	panic("the report must be created before reading credentials or sending requests")
 }
 
 func (unusedDiagnosticCredentials) Expiry() time.Time {
-	panic("existing output must be rejected before reading credentials or sending requests")
+	panic("the report must be created before reading credentials or sending requests")
+}
+
+func TestProtocolDiagnosticRefusesMissingOutputDirectoryBeforeRunner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing", "report.json")
+	err := runProtocolDiagnosticCLI(context.Background(), proxy.Config{ProxyURL: "http://127.0.0.1:1"}, unusedDiagnosticCredentials{}, &protocolDiagnosticFlags{Output: path})
+	if err == nil || !strings.Contains(err.Error(), "report could not be created") {
+		t.Fatalf("want report creation error, got %v", err)
+	}
 }
 
 func TestProtocolDiagnosticRefusesExistingOutputBeforeRunner(t *testing.T) {

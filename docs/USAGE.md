@@ -22,7 +22,7 @@ go build -o bps-local.exe ./cmd/bps-local
 
 ## 2. 独立授权
 
-支持设备码和普通浏览器两种独立授权方式。`--login` 默认保持设备码模式；`--login-method` 只能与 `--login` 一起使用。
+`--login` 默认使用设备码。添加 `--login-method browser` 可免设备码登录，既可以手动复制链接到已有浏览器，也可以让程序打开临时窗口。`--login-method` 只能与 `--login` 一起使用。
 
 ### 设备码登录
 
@@ -40,7 +40,23 @@ go build -o bps-local.exe ./cmd/bps-local
 
 在自己的电脑打开终端输出的网址并输入设备码，保持服务器上的命令运行，等待凭据保存完成。
 
-### 普通浏览器授权
+### 复制链接到已有浏览器（免设备码）
+
+```bash
+./bps-local --login --login-method browser --no-browser \
+  --auth "$HOME/.bps-local/browser-oauth.json" \
+  --proxy http://127.0.0.1:7890
+```
+
+1. 保持命令运行，复制终端里以 `https://auth.openai.com/` 开头的整行链接。
+2. 在你已打开的浏览器窗口中粘贴链接，确认账号和工作区后授权。浏览器可以在另一台电脑上。
+3. 当地址栏跳转到 `https://bps.openai.com/…/auth/callback` 时，复制包含 `code` 和 `state` 的完整网址。把它粘回发起登录的终端并按回车。输入会隐藏，请等待凭据保存成功的提示。
+
+BPS 的回调地址固定在其网站上，CLI 无法从你已打开的窗口自动接收回调。每次运行都会生成新的授权链接，两个链接均请保密。请在 15 分钟内完成，按 `Ctrl+C` 可取消。如果地址栏没有保留完整回调网址，或授权码已失效，请使用下方临时窗口模式重新登录。
+
+这个模式不会启动或控制浏览器，也不读取浏览器的 Cookie 或剪贴板。浏览器使用自己的网络设置，`--proxy` 或 `BPS_LOCAL_PROXY` 只影响 CLI 的令牌交换。请省略 `--browser-path`。
+
+### 临时浏览器窗口授权（免设备码）
 
 本机需要已安装 Chrome、Chromium 或 Edge，并具有可显示浏览器窗口的桌面环境：
 
@@ -52,7 +68,7 @@ go build -o bps-local.exe ./cmd/bps-local
 
 程序使用独立临时 profile 打开授权页面，由你输入账号、密码或验证码，选择工作区并确认授权。它通过 PKCE 完成独立授权，自动捕获本次授权回调并保存凭据，不需要设备码，也不需要安装或打开 Excel。当前仅支持授权站点内的登录流程；Google、Microsoft 等需要跳转到外部站点的第三方 SSO 请使用设备码方式。
 
-浏览器不会读取已有 Chrome、Excel 或 Codex 的登录信息。结束时只关闭本次启动的浏览器并删除临时 profile；原有浏览器窗口和授权文件不受影响。此模式使用 BPS 注册的 HTTPS 回调，并非监听本机 OAuth 回调端口。不要把它与 `--no-browser` 一起使用。
+浏览器不会读取已有 Chrome、Excel 或 Codex 的登录信息。结束时只关闭本次启动的浏览器并删除临时 profile，原有浏览器窗口和授权文件不受影响。此模式自动接收 BPS 注册的 HTTPS 回调，无需粘贴网址。
 
 若自动发现浏览器失败，添加 `--browser-path`，例如：
 
@@ -89,6 +105,8 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 
 `--check` 不发起生成请求。它打印的账号、有效期和 scope 是本地读取或解码的结果，不能证明 BPS 模型权限；授权成功后的 “generation not yet verified” 也表示还未做真实生成验证。
 
+如果令牌已过期，`--check` 仍会显示到期时间和过期状态，随后以非零状态退出。
+
 ## 3. 代理与启动
 
 启动默认端口 `127.0.0.1:8790`：
@@ -103,7 +121,7 @@ OAuth 文件路径的优先级为：`--auth` 参数、`BPS_AUTH_FILE` 环境变�
 BPS_LOCAL_PROXY=http://127.0.0.1:7890 ./bps-local
 ```
 
-`--proxy` 优先于环境变量，支持 `http`、`https`、`socks5`、`socks5h` 地址。浏览器授权模式另要求代理 URL 不含用户名密码。登录和运行服务是两个独立命令，需要分别配置代理；代理地址不会因为一次登录而自动成为后续启动的配置。需要固定代理出口时，请在这两个命令中都显式指定。
+`--proxy` 优先于环境变量，支持 `http`、`https`、`socks5`、`socks5h` 地址。临时浏览器窗口另要求代理 URL 不含用户名密码。登录和运行服务是两个独立命令，需要分别配置代理；代理地址不会因为一次登录而自动成为后续启动的配置。需要固定代理出口时，请在这两个命令中都显式指定。
 
 使用指定授权文件和端口：
 
@@ -152,14 +170,15 @@ curl -N http://127.0.0.1:8790/v1/responses \
 | 请求中的 `reasoning.effort` | 这两个 6.2 模型实际发送的值 |
 |---|---|
 | 未填写或空值 | `medium` |
-| `low`、`medium`、`high`、`xhigh`、`max` | 原样发送 |
+| `low`、`medium`、`high`、`xhigh` | 原样发送 |
 | `none`、`minimal` | `low` |
 | `x-high`、`extra-high`、`extra_high` | `xhigh` |
-| `ultra` | 本地拒绝；如需 `max`，请显式填写，不自动降档 |
+| `ultra` | 本地拒绝 |
+| `max` | 本地拒绝，适用于所有模型 |
 
-其他不支持的强度值也会被拒绝。上述规则只按这两个精确模型 ID 匹配；其他模型保留原有行为，包括将 `max`、`ultra` 映射为 `xhigh`，不新增模型白名单。CLI 没有模型列表接口，也不会根据账号授权自动选择模型。
+其他模型仍将兼容值 `ultra` 转换为 `xhigh`。有效强度为 `max` 时，桥接器在连接上游前返回 HTTP 400。当前请求明确给出的有效强度可以覆盖历史 `configuration_update`；嵌套 `reasoning` 未指定 `effort` 时，仍会读取顶层 `reasoning_effort`。Windows 启动脚本 `bps-codex.ps1` 也会在启动 Codex 前拒绝 `-Effort max`。
 
-本次测试仅确认本地转换及 mock WebSocket 请求中的模型与强度，未验证真实 BPS 账号权限或上游 `max` 支持情况。上游不支持所请求的模型或强度时，错误会返回给调用方，不改用其他模型或较低强度。
+本次测试覆盖本地转换及 mock WebSocket 请求中的模型与强度。实际模型权限以上游返回为准。模型或强度被上游拒绝时，桥接器会把错误返回给调用方。
 
 官方 API 的上下文和工具能力不能直接视为 BPS 的能力；本轮仍沿用 `context_management` 默认值 `200000` 及现有工具转换规则。
 
@@ -189,7 +208,9 @@ curl -N http://127.0.0.1:8790/v1/responses \
 
 默认每账号最多同时运行 `4` 个请求，对应 `4` 个固定 task 槽位。请求取得空闲槽位后，一直持有到生成和连接清理结束；槽位可以供后续请求复用。忙碌时最多允许 `64` 个请求等待，超出后返回 HTTP 429 `bps_queue_full`。`--max-pending 0` 关闭排队，忙碌时直接拒绝新请求。
 
-`--queue-timeout 30s` 是从进入队列起计算的排队及启动限速等待预算。取得槽位不会重置预算；启用 `--upstream-rps` 后，每次拨号（包括握手重试）和 `response.create` 的门控等待都受剩余预算约束。关闭启动限速时不产生这部分等待。此预算不截断已经开始的握手或生成；握手另有共享的 60 秒时限，`--ws-idle-timeout` 单独控制等待下一条上游事件的最长时间。
+请求体读取、排队和启动限速等待共享 `--queue-timeout 30s` 的预算，从服务器接收请求时计时。取得槽位后继续使用剩余预算。启用 `--upstream-rps` 后，每次拨号（包括握手重试）及每次 `response.create` 都受该预算的门控等待限制。已开始的握手和生成有各自的时限。握手使用共享的 60 秒时限，`--ws-idle-timeout` 控制等待下一条上游事件的最长时间。
+
+单个请求体超过 `256 MiB` 时返回 HTTP 413 `bps_request_body_too_large`，读取超时返回 HTTP 408 `bps_request_body_timeout`。进程为正文读取、排队和准备阶段设有 `512 MiB` 的共享请求体缓冲预算，包含扩容时的临时占用。预算只约束这些阶段的请求体缓冲，预算不足时返回 HTTP 503 `bps_request_buffer_full`。
 
 `--upstream-rps` 默认 `0`，表示关闭启动限速，并发槽位仍然生效。设置为正整数时，每账号分别限制任意滚动 1 秒内的 WebSocket 拨号次数和 `response.create` 发送次数。每次拨号尝试（包括安全重试）均计数；一次生成不会因为经过两个门控就占用同一个计数两次。`--rate-wait-timeout` 限制单次启动门控等待时间，同时受剩余 `--queue-timeout` 约束；`--rate-max-pending` 限制等待启动的数量，设为 `0` 使用默认 `64`，不表示关闭排队。
 
@@ -215,18 +236,18 @@ curl -N http://127.0.0.1:8790/v1/responses \
 |---|---|
 | `--login` | 执行独立授权并保存到一个尚不存在的 OAuth 文件，默认使用设备码 |
 | `--login-method` | `device`；可选 `browser`，仅与 `--login` 一起使用 |
-| `--browser-path` | 浏览器授权使用的 Chrome、Chromium 或 Edge 可执行文件路径；省略时自动发现 |
-| `--no-browser` | 设备码登录只打印 URL 和设备码，不自动打开浏览器；不支持 browser 模式 |
+| `--browser-path` | 临时窗口使用的 Chrome、Chromium 或 Edge 可执行文件路径，省略时自动发现。不能与 `--no-browser` 同用 |
+| `--no-browser` | 不打开浏览器。默认打印网址和设备码，配合 `--login-method browser` 时打印授权链接并等待粘贴完整回调网址 |
 | `--auth` | OAuth 文件；未指定时读取 `BPS_AUTH_FILE` 或 `~/.bps-local/oauth.json` |
 | `--auth-path` | 输出选中的 OAuth 路径后退出，不读取凭据 |
-| `--check` | 检查本地凭据信息，不验证上游生成 |
+| `--check` | 显示本地凭据信息，令牌已过期时以非零状态退出 |
 | `--addr` | `127.0.0.1:8790`，仅允许回环地址 |
 | `--proxy` | 默认读取 `BPS_LOCAL_PROXY` |
 | `--upstream-transport` | `ws`，唯一支持的上游传输；旧 `sse` 会被拒绝 |
 | `--ws-idle-timeout` | `2m`，等待下一条上游 WS 事件的最长时间，不是总生成时长 |
 | `--max-concurrent` | `4`，每账号活动请求上限及固定 task 槽位数，范围 `1–10000` |
 | `--max-pending` | `64`，等待 task 槽位的请求上限；`0` 关闭排队 |
-| `--queue-timeout` | `30s`，排队及上游启动等待的总预算，必须大于 `0` |
+| `--queue-timeout` | `30s`，从接收请求起计算，涵盖请求体读取、排队及上游启动等待，必须大于 `0` |
 | `--state-dir` | `BPS_LOCAL_STATE_DIR` 或 `~/.bps-local/local-state`，须在重启时保留 |
 | `--upstream-rps` | `0`，关闭启动限速；正整数分别限制每账号滚动 1 秒的 WS 拨号和 `response.create`，最大 `10000` |
 | `--rate-wait-timeout` | `30s`，单次启动门控等待上限；`0` 使用默认值 |
@@ -234,10 +255,10 @@ curl -N http://127.0.0.1:8790/v1/responses \
 | `--bps-tools-version` | 空，使用上游默认工具版本；可显式指定版本 ID |
 | `--arc-text-session` | 默认关闭，实验性 ARC 文本初始化，不接受客户端工具 |
 | `--version` | 打印构建版本后退出 |
-| `--protocol-diagnostic` | 经显式代理执行两次短 WS 诊断请求，保存报告后退出 |
+| `--protocol-diagnostic` | 经显式代理执行最多两次短 WS 诊断请求，保存报告后退出 |
 | `--diagnostic-model` | `gpt-6-astra`，诊断请求指定的模型，不代表账号一定可用 |
-| `--diagnostic-effort` | `medium`，诊断推理强度；`max` 仅用于 `gpt-6.2-astra` 或 `gpt-6.2-sol` |
-| `--diagnostic-output` | `bps-protocol-diagnostic.json`，必须是尚不存在的报告文件 |
+| `--diagnostic-effort` | `medium`，可选 `none`、`low`、`medium`、`high`、`xhigh` |
+| `--diagnostic-output` | `bps-protocol-diagnostic.json`，须能在现有目录中创建新报告文件 |
 
 诊断模式需要 `--proxy` 或 `BPS_LOCAL_PROXY`，会产生真实请求和用量；不能与登录、本地检查、ARC、版本输出或路径输出模式组合。它只记录协议观测，不判断账号是否“降智”，不改变账号状态。日常使用无需运行。
 
@@ -247,8 +268,9 @@ curl -N http://127.0.0.1:8790/v1/responses \
 |---|---|
 | `bind: address already in use` | 原有进程已占用端口；使用另一个 `--addr` 或先停止已确认的旧进程 |
 | `OAuth destination exists` | 使用新的 `--auth` 路径，登录不会覆盖旧文件 |
-| 浏览器授权无法启动 | 确认已安装 Chrome、Chromium 或 Edge，并使用桌面环境；可用 `--browser-path` 指定可执行文件。无桌面服务器使用设备码模式加 `--no-browser` |
-| 浏览器授权拒绝代理配置 | 代理 URL 不应含用户名密码；带认证的上游代理需先配置本机转发，再使用本机无认证代理地址 |
+| 浏览器授权无法启动 | 确认已安装 Chrome、Chromium 或 Edge，并使用桌面环境，可用 `--browser-path` 指定可执行文件。无桌面服务器可用 `--login --login-method browser --no-browser` 手动复制链接 |
+| `callback mismatch` 或 `state mismatch` | 重新发起登录，确认粘贴的是这次授权后地址栏里的完整回调网址，包含 `code` 和 `state` |
+| 临时浏览器窗口拒绝代理配置 | 代理 URL 不应含用户名密码；带认证的上游代理需先配置本机转发，再使用本机无认证代理地址 |
 | 状态目录已被占用 | 停止持有该目录的旧服务，或为另一个实例指定独立 `--state-dir`；仅修改端口不够，不要删除正在使用的 `owner.lock` |
 | task key 缺失、无效或权限错误 | 恢复该状态目录原有的 `task.key` 并检查权限；不要用新 key 覆盖旧身份 |
 | `bps_queue_full` / `bps_queue_timeout` | 本地槽位等待队列已满或等待预算耗尽；减少并发调用，检查请求是否长时间占用槽位 |

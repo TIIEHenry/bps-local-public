@@ -28,13 +28,13 @@ func validateLoginFlags(login bool, method, browserPath string, noBrowser bool) 
 	if browserPath != "" && method != "browser" {
 		return errors.New("--browser-path requires --login-method browser")
 	}
-	if method == "browser" && noBrowser {
-		return errors.New("browser login requires a local graphical browser; use --login --no-browser for device login on a server")
+	if browserPath != "" && noBrowser {
+		return errors.New("--browser-path cannot be used with --no-browser")
 	}
 	return nil
 }
 
-func runLogin(ctx context.Context, options loginOptions, out io.Writer) error {
+func runLogin(ctx context.Context, options loginOptions, in io.Reader, out io.Writer) error {
 	if err := validateLoginFlags(true, options.Method, options.BrowserPath, options.NoBrowser); err != nil {
 		return err
 	}
@@ -52,8 +52,11 @@ func runLogin(ctx context.Context, options loginOptions, out io.Writer) error {
 		if e != nil {
 			return e
 		}
-		fmt.Fprintln(out, "Opening an isolated browser for BPS authorization. Complete login and consent yourself; waiting up to 15 minutes…")
 		creds, err = client.LoginBrowser(ctx, func(ctx context.Context, address string) (string, error) {
+			if options.NoBrowser {
+				return promptBrowserCallback(ctx, address, in, out)
+			}
+			fmt.Fprintln(out, "Opening an isolated browser for BPS authorization. Complete login and consent yourself; waiting up to 15 minutes…")
 			return auth.CaptureBrowserAuthorization(ctx, address, options.ProxyURL, options.BrowserPath)
 		})
 	} else {

@@ -15,8 +15,15 @@ import (
 )
 
 func TestARCLifecycle(t *testing.T) {
-	for _, scenario := range []string{"success", "opted_out", "registration_rejected", "wrong_topic", "unsafe_url", "not_ready"} {
+	for _, scenario := range []string{"success", "string_history", "mixed_text_parts", "opted_out", "registration_rejected", "wrong_topic", "unsafe_url", "not_ready"} {
 		t.Run(scenario, func(t *testing.T) {
+			wantTask, wantMessage := "task-test", "只回复 OK"
+			if scenario == "string_history" || scenario == "mixed_text_parts" {
+				wantTask = strings.Repeat("a", 64)
+			}
+			if scenario == "mixed_text_parts" {
+				wantMessage = "只回复\nOK"
+			}
 			var mu sync.Mutex
 			steps := []string{}
 			mark := func(s string) { mu.Lock(); steps = append(steps, s); mu.Unlock() }
@@ -63,7 +70,7 @@ func TestARCLifecycle(t *testing.T) {
 				case "task-title":
 					var d map[string]string
 					json.NewDecoder(r.Body).Decode(&d)
-					if d["task_id"] != "task-test" || d["user_message"] != "只回复 OK" {
+					if d["task_id"] != wantTask || d["user_message"] != wantMessage {
 						t.Error("title did not share prepared task and prompt")
 					}
 					io.WriteString(w, `{"title":"test"}`)
@@ -124,15 +131,29 @@ func TestARCLifecycle(t *testing.T) {
 			})
 			up = httptest.NewServer(mux)
 			defer up.Close()
-			s, e := New(Config{Upstream: up.URL + "/basispoints/api/responses", ARCTextSession: true}, nil)
+			store := diagnosticCredentials{token: "test-token", account: "test-account", expiry: time.Now().Add(time.Hour)}
+			s, e := New(Config{Upstream: up.URL + "/basispoints/api/responses", ARCTextSession: true}, store)
 			if e != nil {
 				t.Fatal(e)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			body := []byte(`{"model":"test","input":[{"role":"user","content":[{"type":"input_text","text":"只回复 OK"}]}],"metadata":{"task_id":"task-test"}}`)
-			r, e := s.openUpstream(ctx, body, "test-token", "test-account")
-			if scenario == "success" {
+			prepared := []byte(`{"model":"test","input":[{"role":"user","content":[{"type":"input_text","text":"只回复 OK"}]}],"metadata":{"task_id":"task-test"}}`)
+			switch scenario {
+			case "string_history", "mixed_text_parts":
+				latest := `"只回复 OK"`
+				if scenario == "mixed_text_parts" {
+					latest = `["只回复",{"type":"input_text","text":"OK"}]`
+				}
+				body := `{"model":"test","input":[{"role":"user","content":"上次提问"},{"role":"assistant","content":"上次回答"},{"role":"user","content":` + latest + `}]}`
+				ctx := WithUpstreamTask(ctx, wantTask, strings.Repeat("b", 64))
+				rec := httptest.NewRecorder()
+				s.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/responses", strings.NewReader(body)))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.completed") {
+					t.Fatalf("got HTTP %d %s", rec.Code, rec.Body.String())
+				}
+			case "success":
+				r, e := s.openUpstream(ctx, prepared, "test-token", "test-account")
 				if e != nil {
 					t.Fatal(e)
 				}
@@ -145,7 +166,8 @@ func TestARCLifecycle(t *testing.T) {
 				}
 				_ = r.Close()
 				_ = r.Close()
-			} else {
+			default:
+				r, e := s.openUpstream(ctx, prepared, "test-token", "test-account")
 				if e == nil {
 					r.Close()
 					t.Fatal("expected setup failure")
@@ -157,7 +179,7 @@ func TestARCLifecycle(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			joined := strings.Join(steps, ",")
-			if scenario == "success" {
+			if scenario == "success" || scenario == "string_history" || scenario == "mixed_text_parts" {
 				want := "responses/access,accounts/check,arc/settings,arc/executors/register,control,arc/executors/bp_arc_e_test/ready,task-title,responses"
 				if joined != want {
 					t.Errorf("order=%s", joined)
@@ -170,6 +192,25 @@ func TestARCLifecycle(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestARCRejectsNonTextBeforeOpeningSession(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("rejected ARC request reached %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer up.Close()
+	store := diagnosticCredentials{token: "test-token", account: "test-account", expiry: time.Now().Add(time.Hour)}
+	s, err := New(Config{Upstream: up.URL, ARCTextSession: true}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, content := range []string{`null`, `{"text":"hi"}`, `[{"type":"input_image","image_url":"https://example.com/image.png"}]`} {
+		body := `{"input":[{"role":"user","content":` + content + `}]}`
+		if rec := postResponses(t, s.Handler(), body); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "arc_text_only") {
+			t.Fatalf("content %s returned HTTP %d %s", content, rec.Code, rec.Body.String())
+		}
 	}
 }
 

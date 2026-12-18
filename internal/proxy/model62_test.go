@@ -45,7 +45,7 @@ func TestModel62WebSocketStreamingAndEfforts(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
 		for _, tc := range []struct{ effort, want string }{
 			{"", "medium"}, {"low", "low"}, {"medium", "medium"},
-			{"high", "high"}, {"xhigh", "xhigh"}, {"max", "max"},
+			{"high", "high"}, {"xhigh", "xhigh"},
 			{"none", "low"}, {"minimal", "low"},
 		} {
 			t.Run(model+"/"+tc.effort, func(t *testing.T) {
@@ -97,35 +97,21 @@ func TestModel62WebSocketStreamingAndEfforts(t *testing.T) {
 
 func TestModel62HistoricalMaxAndCurrentOverride(t *testing.T) {
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
-		for _, current := range []string{"", "medium"} {
-			t.Run(model+"/current="+current, func(t *testing.T) {
-				want := "max"
-				if current != "" {
-					want = current
-				}
-				up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
-					assertModel62Create(t, doc, model, want)
-					completeWS(t, ctx, c, []any{})
-				})
-				s := wsBridge(t, up, nil)
-				doc := map[string]any{"model": model, "input": []any{
-					map[string]any{"type": "configuration_update", "reasoning": map[string]any{"effort": "max"}},
-					map[string]any{"role": "user", "content": "continue"},
-				}}
-				if current != "" {
-					doc["reasoning"] = map[string]any{"effort": current}
-				}
-				raw, _ := json.Marshal(doc)
-				rec := postResponses(t, s.Handler(), string(raw))
-				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.completed") {
-					t.Fatalf("history request failed: HTTP %d %s", rec.Code, rec.Body.String())
-				}
+		t.Run(model, func(t *testing.T) {
+			up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
+				assertModel62Create(t, doc, model, "medium")
+				completeWS(t, ctx, c, []any{})
 			})
-		}
+			s := wsBridge(t, up, nil)
+			rec := postResponses(t, s.Handler(), `{"model":"`+model+`","reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"max"}},{"role":"user","content":"continue"}]}`)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.completed") {
+				t.Fatalf("history request failed: HTTP %d %s", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }
 
-func TestModel62RejectsUltraBeforeConnecting(t *testing.T) {
+func TestRejectsDisallowedEffortsBeforeConnecting(t *testing.T) {
 	var attempts atomic.Int32
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		attempts.Add(1)
@@ -133,10 +119,22 @@ func TestModel62RejectsUltraBeforeConnecting(t *testing.T) {
 	}))
 	t.Cleanup(up.Close)
 	s := wsBridge(t, up, nil)
+	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "custom"} {
+		for _, tc := range []struct{ input, effort string }{
+			{`"input":"test","reasoning":{"effort":" MAX "}`, "max"},
+			{`"input":"test","reasoning_effort":"max","reasoning":{"summary":"auto"}`, "max"},
+			{`"input":[{"type":"configuration_update","reasoning":{"effort":"max"}},{"role":"user","content":"continue"}]`, "max"},
+		} {
+			rec := postResponses(t, s.Handler(), `{"model":"`+model+`",`+tc.input+`}`)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(strings.ToLower(rec.Body.String()), tc.effort) {
+				t.Errorf("%s: want explicit %s validation error; HTTP %d %s", model, tc.effort, rec.Code, rec.Body.String())
+			}
+		}
+	}
 	for _, model := range []string{"gpt-6.2-astra", "gpt-6.2-sol"} {
 		rec := postResponses(t, s.Handler(), `{"model":"`+model+`","input":"test","reasoning":{"effort":"ultra"}}`)
 		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "ultra") {
-			t.Errorf("%s: want explicit effort validation error; HTTP %d %s", model, rec.Code, rec.Body.String())
+			t.Errorf("%s: want explicit ultra validation error; HTTP %d %s", model, rec.Code, rec.Body.String())
 		}
 	}
 	if attempts.Load() != 0 {
@@ -145,18 +143,14 @@ func TestModel62RejectsUltraBeforeConnecting(t *testing.T) {
 }
 
 func TestModel62ChangePreservesLegacyEffortMapping(t *testing.T) {
-	for _, effort := range []string{"max", "ultra"} {
-		t.Run(effort, func(t *testing.T) {
-			up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
-				assertModel62Create(t, doc, "gpt-6-astra", "xhigh")
-				completeWS(t, ctx, c, []any{})
-			})
-			s := wsBridge(t, up, nil)
-			rec := postResponses(t, s.Handler(), `{"model":"gpt-6-astra","input":"test","reasoning":{"effort":"`+effort+`"}}`)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.completed") {
-				t.Fatalf("legacy request failed: HTTP %d %s", rec.Code, rec.Body.String())
-			}
-		})
+	up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
+		assertModel62Create(t, doc, "gpt-6-astra", "xhigh")
+		completeWS(t, ctx, c, []any{})
+	})
+	s := wsBridge(t, up, nil)
+	rec := postResponses(t, s.Handler(), `{"model":"gpt-6-astra","input":"test","reasoning":{"effort":"ultra"}}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "response.completed") {
+		t.Fatalf("legacy request failed: HTTP %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -166,13 +160,13 @@ func TestModel62UpstreamErrorDoesNotRetryOrDowngrade(t *testing.T) {
 			var attempts atomic.Int32
 			up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
 				attempts.Add(1)
-				assertModel62Create(t, doc, model, "max")
+				assertModel62Create(t, doc, model, "xhigh")
 				sendWS(t, ctx, c, map[string]any{
 					"type": "error", "code": "unsupported_model", "message": "fixture model is unavailable",
 				})
 			})
 			s := wsBridge(t, up, nil)
-			rec := postResponses(t, s.Handler(), `{"model":"`+model+`","input":"test","reasoning":{"effort":"max"}}`)
+			rec := postResponses(t, s.Handler(), `{"model":"`+model+`","input":"test","reasoning":{"effort":"xhigh"}}`)
 			if attempts.Load() != 1 || !strings.Contains(rec.Body.String(), "unsupported_model") || strings.Contains(rec.Body.String(), "response.completed") {
 				t.Fatalf("error was hidden or retried: attempts=%d HTTP %d %s", attempts.Load(), rec.Code, rec.Body.String())
 			}
@@ -189,7 +183,7 @@ func TestModel62ClientFunctionToolTranslation(t *testing.T) {
 			})
 			native := map[string]any{"type": "function_call", "name": "run_officejs", "id": "fc_model62", "call_id": "call_model62", "status": "completed", "arguments": string(args)}
 			up := wsMock(t, func(ctx context.Context, c *websocket.Conn, doc map[string]any, _ *http.Request) {
-				assertModel62Create(t, doc, model, "max")
+				assertModel62Create(t, doc, model, "xhigh")
 				if _, exists := doc["tools"]; exists {
 					t.Error("client tools must be converted into the BPS prologue")
 				}
@@ -201,7 +195,7 @@ func TestModel62ClientFunctionToolTranslation(t *testing.T) {
 				completeWS(t, ctx, c, []any{native})
 			})
 			s := wsBridge(t, up, nil)
-			rec := postResponses(t, s.Handler(), `{"model":"`+model+`","input":"Call test_tool","reasoning":{"effort":"max"},"tools":[{"type":"function","name":"test_tool","parameters":{"type":"object"}}]}`)
+			rec := postResponses(t, s.Handler(), `{"model":"`+model+`","input":"Call test_tool","reasoning":{"effort":"xhigh"},"tools":[{"type":"function","name":"test_tool","parameters":{"type":"object"}}]}`)
 			var translated map[string]any
 			for _, event := range model62SSEEvents(t, rec.Body.String()) {
 				if event["type"] == "response.output_item.done" {

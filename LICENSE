@@ -338,6 +338,8 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 Section 6
 Applies to:
   - golang.org/x/image v0.46.0 (LICENSE)
+  - golang.org/x/sys v0.48.0 (LICENSE)
+  - golang.org/x/term v0.46.0 (LICENSE)
   - golang.org/x/text v0.42.0 (LICENSE)
   - Go go1.26.0 (LICENSE)
 ========================================================================
@@ -375,6 +377,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Section 7
 Applies to:
   - golang.org/x/image v0.46.0 (PATENTS)
+  - golang.org/x/sys v0.48.0 (PATENTS)
+  - golang.org/x/term v0.46.0 (PATENTS)
   - golang.org/x/text v0.42.0 (PATENTS)
   - Go go1.26.0 (PATENTS)
 ========================================================================

@@ -59,6 +59,113 @@ func assertNoSlotLeak(t *testing.T, a *admission) {
 	}
 }
 
+type pausedSlotContext struct {
+	context.Context
+	waiting chan struct{}
+	resume  chan struct{}
+}
+
+func (c *pausedSlotContext) Done() <-chan struct{} {
+	close(c.waiting)
+	<-c.resume
+	return c.Context.Done()
+}
+
+func TestAdmissionServiceCancellationPreventsGrantOnRelease(t *testing.T) {
+	serviceCtx, cancelService := context.WithCancel(context.Background())
+	defer cancelService()
+	a, err := newAdmission(Limits{PerAccount: 1, Queue: 1, Wait: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.serviceContext = serviceCtx
+	release, err := a.acquire(context.Background(), "account", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// Delay the waiting request while the service cancels and the active
+	// request returns its slot. Its own request context remains live.
+	requestCtx := &pausedSlotContext{context.Background(), make(chan struct{}), make(chan struct{})}
+	resume := sync.OnceFunc(func() { close(requestCtx.resume) })
+	defer resume()
+	result := make(chan testSlotLease, 1)
+	go func() {
+		slot, release, err := a.acquireSlot(requestCtx, "account", "")
+		result <- testSlotLease{slot, release, err}
+	}()
+	select {
+	case <-requestCtx.waiting:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach the admission wait")
+	}
+	cancelService()
+	release()
+	if active := a.snapshot()["active"]; active != 0 {
+		t.Fatalf("slot was granted during service shutdown: active=%v", active)
+	}
+	resume()
+	if lease := receiveSlot(t, result); lease.slot != 0 || lease.release != nil || !errors.Is(lease.err, errDraining) {
+		t.Fatalf("expected pending request to drain, got %+v", lease)
+	}
+	assertNoSlotLeak(t, a)
+}
+
+type stopBeforeSlotConfirmationContext struct {
+	context.Context
+	stopService context.CancelFunc
+	waiting     bool
+}
+
+func (c *stopBeforeSlotConfirmationContext) Done() <-chan struct{} {
+	c.waiting = true
+	return c.Context.Done()
+}
+
+func (c *stopBeforeSlotConfirmationContext) Err() error {
+	if c.waiting {
+		c.stopService()
+	}
+	return c.Context.Err()
+}
+
+func TestAdmissionServiceCancellationAfterGrantPreventsConfirmation(t *testing.T) {
+	serviceCtx, stopService := context.WithCancel(context.Background())
+	defer stopService()
+	a, err := newAdmission(Limits{PerAccount: 1, Queue: 1, Wait: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.serviceContext = serviceCtx
+	release, err := a.acquire(context.Background(), "account", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	// With the request and service contexts both live, releasing the held
+	// slot makes ready win the select. The confirmation check then stops
+	// the service while the request context remains live.
+	requestCtx := &stopBeforeSlotConfirmationContext{Context: context.Background(), stopService: stopService}
+	observed, result := startSlotAcquire(a, requestCtx, "account", "")
+	select {
+	case <-observed:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach the admission wait")
+	}
+	release()
+	lease := receiveSlot(t, result)
+	if lease.release != nil {
+		lease.release()
+	}
+	if serviceCtx.Err() != context.Canceled {
+		t.Fatal("service did not stop during confirmation")
+	}
+	if lease.slot != 0 || lease.release != nil || !errors.Is(lease.err, errDraining) {
+		t.Fatalf("admission confirmed a lease after stopping: slot=%d err=%v", lease.slot, lease.err)
+	}
+	assertNoSlotLeak(t, a)
+}
+
 func TestAdmissionSlotsLowestFreeAndAccountIsolation(t *testing.T) {
 	a, err := newAdmission(Limits{PerAccount: 3, Queue: 0, Wait: time.Second})
 	if err != nil {

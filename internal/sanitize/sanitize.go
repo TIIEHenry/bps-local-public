@@ -31,16 +31,15 @@ func (r Report) Empty() bool {
 
 // serverExecuted reports whether a tool runs on OpenAI's servers rather than on
 // the client. Only these are unavailable through the Excel gateway.
-func serverExecuted(tool gjson.Result) (string, bool) {
-	kind := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
+func serverExecuted(kind string) bool {
 	switch kind {
 	case "image_generation", "web_search", "web_search_preview",
 		"web_search_preview_2025_03_11", "web_search_2025_08_26",
 		"code_interpreter", "file_search", "computer_use_preview",
 		"mcp", "web_search_2025_08_26_preview":
-		return kind, true
+		return true
 	}
-	return "", false
+	return false
 }
 
 // Apply removes server-executed tools and rewrites tool_choice when it named one.
@@ -57,10 +56,9 @@ func Apply(raw []byte) ([]byte, Report, error) {
 
 	if tools.IsArray() {
 		kept := make([]json.RawMessage, 0, len(tools.Array()))
-		removed := make(map[string]bool, 4)
 		tools.ForEach(func(_, tool gjson.Result) bool {
-			if kind, bad := serverExecuted(tool); bad {
-				removed[kind] = true
+			kind := strings.ToLower(strings.TrimSpace(tool.Get("type").String()))
+			if serverExecuted(kind) {
 				report.RemovedServerTools = append(report.RemovedServerTools, kind)
 				return true
 			}
@@ -80,39 +78,26 @@ func Apply(raw []byte) ([]byte, Report, error) {
 				return nil, report, fmt.Errorf("rewrite tools: %w", err)
 			}
 		}
+	}
 
-		// tool_choice naming anything the gateway cannot run would 400 upstream,
-		// whether or not that tool appeared in this request's tools array.
-		choice := gjson.GetBytes(out, "tool_choice")
-		if choice.Exists() && choice.Type == gjson.JSON {
-			name := strings.ToLower(strings.TrimSpace(choice.Get("name").String()))
-			kind := strings.ToLower(strings.TrimSpace(choice.Get("type").String()))
-			if removed[name] || removed[kind] || namesServerTool(name) || namesServerTool(kind) {
-				rewritten, err := sjson.SetBytes(out, "tool_choice", "auto")
-				if err != nil {
-					return nil, report, fmt.Errorf("rewrite tool_choice: %w", err)
-				}
-				out = rewritten
-				report.ForcedToolChoice = "auto"
+	choice := gjson.GetBytes(out, "tool_choice")
+	if choice.Type == gjson.JSON {
+		kind := strings.ToLower(strings.TrimSpace(choice.Get("type").String()))
+		if kind == "" {
+			// Older requests identified hosted capabilities by name alone.
+			kind = strings.ToLower(strings.TrimSpace(choice.Get("name").String()))
+		}
+		if serverExecuted(kind) {
+			rewritten, err := sjson.SetBytes(out, "tool_choice", "auto")
+			if err != nil {
+				return nil, report, fmt.Errorf("rewrite tool_choice: %w", err)
 			}
+			out = rewritten
+			report.ForcedToolChoice = "auto"
 		}
 	}
 
 	return out, report, nil
-}
-
-// namesServerTool reports whether a tool_choice name or type refers to something
-// the gateway executes server-side.
-func namesServerTool(s string) bool {
-	if s == "" {
-		return false
-	}
-	switch s {
-	case "image_generation", "web_search", "web_search_preview", "code_interpreter",
-		"file_search", "computer_use_preview":
-		return true
-	}
-	return strings.Contains(s, "web_search") || strings.Contains(s, "image_generation")
 }
 
 func mustMarshal(v any) []byte {

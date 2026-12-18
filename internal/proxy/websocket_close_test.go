@@ -166,7 +166,7 @@ func readCloseTestFrame(r *bufio.Reader) (byte, []byte, error) {
 func TestWebSocketNormalCloseDeadlineAndCancellation(t *testing.T) {
 	for _, cancelDuringClose := range []bool{false, true} {
 		t.Run(fmt.Sprintf("cancel=%v", cancelDuringClose), func(t *testing.T) {
-			up, observed, ended, attempts := unresponsiveClosePeer(t, `{"type":"response.completed"}`)
+			up, observed, ended, attempts := unresponsiveClosePeer(t, `{"type":"response.completed","response":{"status":"completed","output":[]}}`)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			body := closeTestBody(t, up, ctx, true)
@@ -240,7 +240,7 @@ func TestWebSocketCloseConcurrentWithTerminalRead(t *testing.T) {
 	// downstream cancellation while the single reader is consuming the terminal.
 	for range 20 {
 		up := wsMock(t, func(ctx context.Context, c *websocket.Conn, _ map[string]any, _ *http.Request) {
-			_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.completed"}`))
+			_ = c.Write(ctx, websocket.MessageText, []byte(`{"type":"response.completed","response":{"status":"completed","output":[]}}`))
 			_, _, _ = c.Read(ctx)
 		})
 		body := closeTestBody(t, up, context.Background(), false)

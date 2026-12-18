@@ -135,7 +135,7 @@ func TestProtocolDiagnosticObservesBPSWithoutInventingQualityVerdict(t *testing.
 }
 
 func TestProtocolDiagnosticFailureNeverRetries(t *testing.T) {
-	for _, scenario := range []string{"401", "redirect", "stream_error", "cancel"} {
+	for _, scenario := range []string{"401", "redirect", "stream_error", "local_stream_error", "cancel"} {
 		t.Run(scenario, func(t *testing.T) {
 			var calls atomic.Int32
 			entered := make(chan struct{})
@@ -166,6 +166,13 @@ func TestProtocolDiagnosticFailureNeverRetries(t *testing.T) {
 					sendWS(t, r.Context(), conn, map[string]any{"type": "error", "message": "private-upstream-error"})
 					return
 				}
+				if scenario == "local_stream_error" {
+					completeWS(t, r.Context(), conn, []any{map[string]any{
+						"type": "function_call", "id": "fc_local", "call_id": "call_local",
+						"name": "private-undeclared-tool", "arguments": `{"secret":"private-tool-argument"}`,
+					}})
+					return
+				}
 				close(entered)
 				_, _, _ = conn.Read(r.Context())
 			}))
@@ -180,11 +187,40 @@ func TestProtocolDiagnosticFailureNeverRetries(t *testing.T) {
 			if err == nil || calls.Load() != 1 || len(report.Shots) != 1 || report.Shots[0].Completed || report.QualityAssessment != "not_assessed" {
 				t.Fatalf("failure retried or graded: %+v error=%v", report, err)
 			}
+			shot := report.Shots[0]
+			if scenario == "local_stream_error" && (!shot.UpstreamCompleted || shot.LocalStatus != http.StatusOK || shot.EventCounts["response.completed"] != 1 || shot.LocalTerminalEvent != "response.failed" || shot.Failure != "local_stream_failed") {
+				t.Fatalf("lost the upstream completion or local failure: %+v", shot)
+			}
+			if scenario == "stream_error" && (shot.UpstreamCompleted || shot.Failure != "upstream_protocol_or_response_error") {
+				t.Fatalf("lost the upstream failure: %+v", shot)
+			}
 			raw, _ := json.Marshal(report)
-			if strings.Contains(string(raw), "private-upstream-error") || strings.Contains(string(raw), "secret-bearer") || strings.Contains(err.Error(), "private") {
-				t.Fatal("failure leaked remote details")
+			for _, private := range []string{"private-upstream-error", "secret-bearer", "private-undeclared-tool", "private-tool-argument"} {
+				if strings.Contains(string(raw), private) || strings.Contains(err.Error(), private) {
+					t.Fatal("failure leaked remote details")
+				}
 			}
 		})
+	}
+}
+
+func TestDiagnosticWriterRecognizesOnlyCompleteLocalTerminalEvents(t *testing.T) {
+	writer := &diagnosticWriter{header: http.Header{"Content-Type": {"text/event-stream"}}}
+	for _, part := range []string{
+		"event: response.output_text.delta\nda",
+		`ta: {"delta":"event: response.completed\n` + strings.Repeat("x", 40000),
+		"\"}\n\n",
+		"event: response.co", "mpleted\nda", `ta: {"response":{"status":"completed"}}` + "\n",
+	} {
+		if _, err := writer.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+		if writer.terminalEvent != "" {
+			t.Fatalf("detected terminal event before the complete frame: %q", writer.terminalEvent)
+		}
+	}
+	if _, err := writer.Write([]byte("\n")); err != nil || writer.terminalEvent != "response.completed" {
+		t.Fatalf("split terminal frame was missed: event=%q, error=%v", writer.terminalEvent, err)
 	}
 }
 

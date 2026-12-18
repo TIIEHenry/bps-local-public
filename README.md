@@ -26,7 +26,17 @@ go build -o bps-local ./cmd/bps-local
 
 终端显示设备码并打开授权页面，由你完成登录与确认。默认保存到 `~/.bps-local/oauth.json`；若文件已存在，程序拒绝覆盖，可用 `--auth` 指定另一个文件。程序不会自动读取或修改 Codex 的授权文件。
 
-也可以使用普通浏览器授权，无需输入设备码。需要已安装 Chrome、Chromium 或 Edge：
+**使用已打开的浏览器，无需设备码**。运行下面的命令后，复制终端里的链接，在想用的浏览器窗口中打开。
+
+```bash
+./bps-local --login --login-method browser --no-browser \
+  --auth "$HOME/.bps-local/browser-oauth.json" \
+  --proxy http://127.0.0.1:7890
+```
+
+确认授权后，复制地址栏里包含 `code` 和 `state` 的完整 `bps.openai.com` 回调网址，粘回同一终端并按回车。粘贴时终端不会显示内容。请在 15 分钟内完成，两个链接都不要分享。已有浏览器沿用自己的代理设置。
+
+如果授权后地址栏没有保留完整回调网址，或者希望自动接收回调，可去掉 `--no-browser`，让程序打开独立的临时窗口。本机需安装 Chrome、Chromium 或 Edge。
 
 ```bash
 ./bps-local --login --login-method browser \
@@ -34,9 +44,9 @@ go build -o bps-local ./cmd/bps-local
   --proxy http://127.0.0.1:7890
 ```
 
-程序打开独立的临时浏览器窗口，由你完成登录、验证码和授权；成功后自动保存凭据。它不读取已有 Chrome、Excel 或 Codex 的登录信息，结束时关闭本次窗口并清理临时 profile。无法自动找到浏览器时，用 `--browser-path` 指定其可执行文件路径。浏览器模式仅支持无用户名密码的代理；带认证的上游代理需先通过本地转发使用。
+由你完成登录、验证码和授权，成功后程序自动保存凭据。它不读取已有 Chrome、Excel 或 Codex 的登录信息，结束时关闭本次窗口并清理临时 profile。无法自动找到浏览器时，用 `--browser-path` 指定其可执行文件路径。临时窗口仅支持无用户名密码的代理，带认证的上游代理需先通过本地转发使用。
 
-无桌面的 Linux 使用设备码模式加 `--no-browser`，在其他电脑打开终端输出的网址完成授权。`--login-method browser` 不支持 `--no-browser`。详细步骤见 [独立授权](docs/USAGE.md#2-独立授权)。
+无桌面的 Linux 也可使用上述手动复制链接的方式，或使用 `--login --no-browser` 在其他电脑上输入设备码。详细步骤见 [独立授权](docs/USAGE.md#2-独立授权)。
 
 启动桥接器，保持该终端运行：
 
@@ -66,9 +76,9 @@ curl -N http://127.0.0.1:8790/v1/responses \
   -d '{"model":"gpt-6.2-sol","input":"只回复 OK","stream":true,"reasoning":{"effort":"medium"}}'
 ```
 
-使用 `gpt-6.2-astra` 时替换示例中的模型 ID 即可。这两个模型的 `low`、`medium`、`high`、`xhigh`、`max` 原样发送，省略强度时使用 `medium`；`ultra` 会被拒绝，需要最高档时请显式填写 `max`。兼容值映射及其他模型行为见 [请求与会话](docs/USAGE.md#4-请求与会话)。
+使用 `gpt-6.2-astra` 时替换示例中的模型 ID 即可。这两个模型接受 `low`、`medium`、`high`、`xhigh`，省略强度时使用 `medium`，并在本地拒绝 `ultra`。所有模型均在本地拒绝 `max`。兼容值映射见 [请求与会话](docs/USAGE.md#4-请求与会话)。
 
-本次验证覆盖本地转换与 mock WebSocket 转发，未执行真实上游验收。账号能否使用这两个模型、BPS 是否接受 `max`，仍需以实际请求结果为准；上游不支持时返回错误，不自动降低强度。
+本次验证覆盖本地转换与 mock WebSocket 转发。实际模型权限以上游返回为准。模型或强度被上游拒绝时，桥接器会把错误返回给调用方。
 
 ## 使用范围
 
@@ -104,6 +114,10 @@ Windows 构建使用 `go build -o bps-local.exe ./cmd/bps-local`。附带的启�
 ```
 
 发布包由 `scripts/package.sh` 仅构建 `./cmd/bps-local`，附带使用文档、许可、占位凭据示例及 Windows 启动脚本。
+
+## 并发逻辑验证
+
+修改槽位调度或启动限速时，在源码根目录运行 `python3 scripts/check-tla.py`。它用 TLC 检查排队、取消、停服和滚动限速窗口的 TLA+ 模型。模型假设、离线运行方法和对应的 Go 回归测试见源码中的 `formal/README.md`。构建和运行 CLI 无需 Java。
 
 ## 许可与来源
 

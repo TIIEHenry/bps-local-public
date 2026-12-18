@@ -36,7 +36,7 @@ func serveStandalone(ctx context.Context, bridge *proxy.Server, store proxy.Cred
 		return err
 	}
 	defer state.Close()
-	handler, err := gateway.NewStandaloneHandler(bridge, store, state.Key(), limits)
+	handler, err := gateway.NewStandaloneHandlerWithContext(ctx, bridge, store, state.Key(), limits)
 	if err != nil {
 		return err
 	}

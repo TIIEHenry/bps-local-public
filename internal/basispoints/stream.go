@@ -97,10 +97,12 @@ func (b *Bridge) transform(reader io.Reader, writer io.Writer) error {
 		if kind == "" {
 			kind = event
 		}
-		if b.structured != nil && kind == "response.completed" {
-			if response, ok := payload["response"].(object); !ok || response == nil {
+		response, _ := payload["response"].(object)
+		if kind == "response.completed" && response == nil {
+			if b.structured != nil {
 				return fmt.Errorf("basispoints structured output is missing its terminal response")
 			}
+			return fmt.Errorf("basispoints completion is missing its terminal response object")
 		}
 		if isToolEvent(kind) {
 			return nil
@@ -121,7 +123,7 @@ func (b *Bridge) transform(reader io.Reader, writer io.Writer) error {
 			pendingTools[text(item["call_id"])+"\x00"+text(item["id"])] = true
 			return nil
 		}
-		if response, ok := payload["response"].(object); ok {
+		if response != nil {
 			if b.structured != nil {
 				config, _ := response["text"].(object)
 				if config == nil {

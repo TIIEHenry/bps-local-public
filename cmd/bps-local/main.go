@@ -34,8 +34,8 @@ func main() {
 	var (
 		login         = flag.Bool("login", false, "perform BPS login and save a new independent OAuth file")
 		loginMethod   = flag.String("login-method", "", "login method: device (default) or browser; requires --login")
-		browserPath   = flag.String("browser-path", "", "Chrome, Chromium, or Edge executable for --login --login-method browser")
-		noBrowser     = flag.Bool("no-browser", false, "device login only: print login URL without opening a browser")
+		browserPath   = flag.String("browser-path", "", "Chrome, Chromium, or Edge executable for isolated browser login")
+		noBrowser     = flag.Bool("no-browser", false, "print the login URL without opening a browser. With --login-method browser, paste the full callback URL back into this terminal")
 		addr          = flag.String("addr", "127.0.0.1:8790", "loopback address to listen on")
 		authPath      = flag.String("auth", "", "BPS OAuth file (default: $BPS_AUTH_FILE or ~/.bps-local/oauth.json)")
 		showAuthPath  = flag.Bool("auth-path", false, "print selected OAuth file path without reading credentials")
@@ -44,7 +44,7 @@ func main() {
 		wsIdle        = flag.Duration("ws-idle-timeout", 2*time.Minute, "maximum wait for the next upstream WebSocket event")
 		maxConcurrent = flag.Int("max-concurrent", gateway.DefaultLimits().PerAccount, "maximum active requests and fixed task slots per account (1-10000)")
 		maxPending    = flag.Int("max-pending", 64, "maximum requests waiting for a task slot; 0 disables queuing")
-		queueWait     = flag.Duration("queue-timeout", 30*time.Second, "total admission and upstream-start wait budget (does not limit generation time)")
+		queueWait     = flag.Duration("queue-timeout", 30*time.Second, "total budget from request arrival for reading the body, queuing, and waiting for upstream start (does not limit generation time)")
 		stateDir      = flag.String("state-dir", os.Getenv("BPS_LOCAL_STATE_DIR"), "private task state directory (default ~/.bps-local/local-state); preserve across restarts")
 		upstreamRPS   = flag.Int("upstream-rps", 0, "per-account response.create starts in any rolling second; 0 disables (maximum 10000)")
 		rateWait      = flag.Duration("rate-wait-timeout", 30*time.Second, "maximum wait for an upstream start slot")
@@ -87,7 +87,7 @@ func main() {
 		if err := runLogin(ctx, loginOptions{
 			Method: *loginMethod, BrowserPath: *browserPath, NoBrowser: *noBrowser,
 			AuthPath: authPathOrDefault(*authPath), ProxyURL: *proxyURL,
-		}, os.Stdout); err != nil {
+		}, os.Stdin, os.Stdout); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -119,40 +119,44 @@ func main() {
 		return
 	}
 
+	if *check {
+		metadata := store.Metadata()
+		fmt.Printf("auth.json      : %s\n", authPathOrDefault(*authPath))
+		fmt.Printf("account id     : %s\n", maskID(metadata.AccountID))
+		if metadata.Plan != "" {
+			fmt.Printf("plan           : %s\n", metadata.Plan)
+		}
+		if metadata.ExpiresAt.IsZero() {
+			fmt.Println("token expires  : unknown")
+		} else {
+			fmt.Printf("token expires  : %s\n", metadata.ExpiresAt.Format(time.RFC3339))
+		}
+		fmt.Printf("client id      : %s\n", maskID(metadata.ClientID))
+		if metadata.ScopesKnown {
+			fmt.Printf("scopes (%s)   : %s\n", metadata.ScopeClaim, strings.Join(metadata.Scopes, ", "))
+		} else {
+			fmt.Println("scopes         : unknown (missing or invalid claim)")
+		}
+		status := "local credentials loaded"
+		expired := !metadata.ExpiresAt.IsZero() && !metadata.ExpiresAt.After(time.Now())
+		if expired {
+			status = "local token expired"
+		}
+		fmt.Printf("status         : %s\n", status)
+		fmt.Println("BPS generation : not verified; decoded JWT claims are not authorization proof")
+		fmt.Println("OAuth refresh  : disabled; stored refresh_token is not exchanged")
+		if expired {
+			log.Fatalf("credentials: %v", auth.ErrExpired)
+		}
+		return
+	}
+
 	token, accountID, err := store.Credentials()
 	if err != nil {
 		log.Fatalf("credentials: %v", err)
 	}
 	if accountID == "" {
 		accountID = auth.AccountIDFromToken(token)
-	}
-
-	if *check {
-		fmt.Printf("auth.json      : %s\n", authPathOrDefault(*authPath))
-		fmt.Printf("account id     : %s\n", maskID(accountID))
-		if plan := auth.PlanType(token); plan != "" {
-			fmt.Printf("plan           : %s\n", plan)
-		}
-		if expiry := store.Expiry(); expiry.IsZero() {
-			fmt.Println("token expires  : unknown")
-		} else {
-			fmt.Printf("token expires  : %s\n", expiry.Format(time.RFC3339))
-		}
-		info := auth.InspectToken(token)
-		fmt.Printf("client id      : %s\n", maskID(info.ClientID))
-		if info.ScopesKnown {
-			fmt.Printf("scopes (%s)   : %s\n", info.ScopeClaim, strings.Join(info.Scopes, ", "))
-		} else {
-			fmt.Println("scopes         : unknown (missing or invalid claim)")
-		}
-		status := "local credentials loaded"
-		if expiry := store.Expiry(); !expiry.IsZero() && !expiry.After(time.Now()) {
-			status = "local token expired"
-		}
-		fmt.Printf("status         : %s\n", status)
-		fmt.Println("BPS generation : not verified; decoded JWT claims are not authorization proof")
-		fmt.Println("OAuth refresh  : disabled; stored refresh_token is not exchanged")
-		return
 	}
 
 	if !proxy.IsLoopback(*addr) {

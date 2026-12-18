@@ -35,22 +35,27 @@ type accountLimit struct {
 	Revision int64
 }
 type admission struct {
-	mu        sync.Mutex
-	limits    Limits
-	active    int
-	accounts  map[string]int
-	slots     map[string]map[int]bool
-	overrides map[string]accountLimit
-	sessions  map[string]bool
-	queue     []*ticket
-	draining  bool
+	serviceContext context.Context
+	mu             sync.Mutex
+	limits         Limits
+	active         int
+	accounts       map[string]int
+	slots          map[string]map[int]bool
+	overrides      map[string]accountLimit
+	sessions       map[string]bool
+	queue          []*ticket
+	draining       bool
 }
 
 func newAdmission(l Limits) (*admission, error) {
 	if l.Global < 0 || l.PerAccount < 1 || l.Queue < 0 || l.Wait <= 0 {
 		return nil, errors.New("invalid gateway admission limits")
 	}
-	return &admission{limits: l, accounts: map[string]int{}, slots: map[string]map[int]bool{}, overrides: map[string]accountLimit{}, sessions: map[string]bool{}}, nil
+	return &admission{serviceContext: context.Background(), limits: l, accounts: map[string]int{}, slots: map[string]map[int]bool{}, overrides: map[string]accountLimit{}, sessions: map[string]bool{}}, nil
+}
+
+func (a *admission) drainingLocked() bool {
+	return a.draining || a.serviceContext.Err() != nil
 }
 func (a *admission) accountLimitLocked(account string) int {
 	limit := a.limits.PerAccount
@@ -109,7 +114,7 @@ func (a *admission) releaseLocked(t *ticket) {
 	delete(a.sessions, t.session)
 }
 func (a *admission) dispatch() {
-	if a.draining {
+	if a.drainingLocked() {
 		return
 	}
 	// Preserve arrival order per session, while allowing independent accounts to progress.
@@ -128,6 +133,20 @@ func (a *admission) acquire(ctx context.Context, account, session string) (func(
 	return release, err
 }
 
+// checkCapacity rejects a full queue before a caller starts uploading. The
+// caller still competes for a slot once its body is ready.
+func (a *admission) checkCapacity(account string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.drainingLocked() {
+		return errDraining
+	}
+	if len(a.queue) >= a.limits.Queue && !a.eligible(&ticket{account: account}) {
+		return errQueueFull
+	}
+	return nil
+}
+
 // acquireSlot atomically reserves account capacity and its lowest free slot.
 // The caller owns that slot until release, including response and WS cleanup.
 // Slot numbers carry no history; stable upstream task identity is derived by
@@ -138,7 +157,7 @@ func (a *admission) acquireSlot(ctx context.Context, account, session string) (i
 	}
 	t := &ticket{account: account, session: session, ready: make(chan struct{})}
 	a.mu.Lock()
-	if a.draining {
+	if a.drainingLocked() {
 		a.mu.Unlock()
 		return 0, nil, errDraining
 	}
@@ -158,6 +177,8 @@ func (a *admission) acquireSlot(ctx context.Context, account, session string) (i
 	var err error
 	select {
 	case <-t.ready:
+	case <-a.serviceContext.Done():
+		err = errDraining
 	case <-ctx.Done():
 		err = ctx.Err()
 	case <-timer.C:
@@ -167,7 +188,7 @@ func (a *admission) acquireSlot(ctx context.Context, account, session string) (i
 	if err == nil {
 		err = ctx.Err()
 	}
-	if err == nil && a.draining && !t.granted {
+	if a.drainingLocked() {
 		err = errDraining
 	}
 	if err != nil && !t.granted {
@@ -210,7 +231,7 @@ func (a *admission) snapshot() map[string]any {
 }
 
 func (a *admission) snapshotLocked() map[string]any {
-	return map[string]any{"active": a.active, "queued": len(a.queue), "active_accounts": len(a.accounts), "active_sessions": len(a.sessions), "draining": a.draining, "max_concurrent": a.limits.Global, "max_per_account": a.limits.PerAccount, "max_queue": a.limits.Queue, "queue_timeout_seconds": a.limits.Wait.Seconds()}
+	return map[string]any{"active": a.active, "queued": len(a.queue), "active_accounts": len(a.accounts), "active_sessions": len(a.sessions), "draining": a.drainingLocked(), "max_concurrent": a.limits.Global, "max_per_account": a.limits.PerAccount, "max_queue": a.limits.Queue, "queue_timeout_seconds": a.limits.Wait.Seconds()}
 }
 
 // Updates only affect admission; running generations are allowed to finish.

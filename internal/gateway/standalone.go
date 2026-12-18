@@ -20,6 +20,7 @@ type StandaloneHandler struct {
 	fallback  http.Handler
 	key       string
 	admission *admission
+	bodies    requestBodyBudget
 	ctx       context.Context
 	cancel    context.CancelFunc
 	mu        sync.Mutex
@@ -28,6 +29,12 @@ type StandaloneHandler struct {
 }
 
 func NewStandaloneHandler(bridge *proxy.Server, store proxy.CredentialSource, key string, limits Limits) (*StandaloneHandler, error) {
+	return NewStandaloneHandlerWithContext(context.Background(), bridge, store, key, limits)
+}
+
+// NewStandaloneHandlerWithContext drains admission as soon as the shared
+// service context is canceled, even while HTTP cancellation reaches each request.
+func NewStandaloneHandlerWithContext(serviceContext context.Context, bridge *proxy.Server, store proxy.CredentialSource, key string, limits Limits) (*StandaloneHandler, error) {
 	if bridge == nil || store == nil || len(key) < 32 {
 		return nil, errors.New("standalone bridge, credentials and persistent task key are required")
 	}
@@ -38,7 +45,8 @@ func NewStandaloneHandler(bridge *proxy.Server, store proxy.CredentialSource, ke
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	gate.serviceContext = serviceContext
+	ctx, cancel := context.WithCancel(serviceContext)
 	return &StandaloneHandler{bridge: bridge, store: store, fallback: bridge.Handler(), key: key, admission: gate, ctx: ctx, cancel: cancel}, nil
 }
 
@@ -56,8 +64,9 @@ func (s *StandaloneHandler) Close() {
 func (s *StandaloneHandler) Wait() { s.handlers.Wait() }
 
 func (s *StandaloneHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	receivedAt := time.Now()
 	s.mu.Lock()
-	if s.closing {
+	if s.closing || s.admission.serviceContext.Err() != nil {
 		s.mu.Unlock()
 		fail(w, http.StatusServiceUnavailable, "bps_gateway_draining")
 		return
@@ -94,22 +103,27 @@ func (s *StandaloneHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	stop := context.AfterFunc(s.ctx, cancel)
 	defer stop()
 	defer cancel()
-	queueStarted := time.Now()
-	slot, release, err := s.admission.acquireSlot(ctx, admissionKey, "")
+	startDeadline := receivedAt.Add(s.admission.limits.Wait)
+	admissionCtx, stopAdmission := context.WithDeadline(ctx, startDeadline)
+	defer stopAdmission()
+	if err := s.admission.checkCapacity(admissionKey); err != nil {
+		closeUnreadBody(w, r)
+		s.failAdmission(w, ctx, err)
+		return
+	}
+	// For HTTP/1.1, reaching EOF lets net/http watch for a disconnect during
+	// admission. Uploads use a separate budget so slow clients own no slot.
+	body := requestBuffer{budget: &s.bodies}
+	defer body.release()
+	if err := body.read(admissionCtx, w, r); err != nil {
+		closeUnreadBody(w, r)
+		s.failBodyRead(w, err)
+		return
+	}
+	slot, release, err := s.admission.acquireSlot(admissionCtx, admissionKey, "")
+	stopAdmission()
 	if err != nil {
-		status, code := http.StatusTooManyRequests, "bps_queue_timeout"
-		if errors.Is(err, errQueueFull) {
-			code = "bps_queue_full"
-		}
-		if errors.Is(err, errDraining) || s.ctx.Err() != nil {
-			status, code = http.StatusServiceUnavailable, "bps_gateway_draining"
-		} else if ctx.Err() != nil {
-			status, code = 499, "request_cancelled"
-		}
-		if status == http.StatusTooManyRequests {
-			w.Header().Set("Retry-After", "1")
-		}
-		fail(w, status, code)
+		s.failAdmission(w, ctx, err)
 		return
 	}
 	defer release()
@@ -120,8 +134,25 @@ func (s *StandaloneHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx = proxy.WithUpstreamTask(ctx, slotTaskID(s.key, admissionKey, slot), turn)
 	w.Header().Set("X-BPS-Task-Slot", strconv.Itoa(slot))
-	w.Header().Set("X-BPS-Queue-Ms", strconv.FormatInt(time.Since(queueStarted).Milliseconds(), 10))
+	w.Header().Set("X-BPS-Queue-Ms", strconv.FormatInt(time.Since(receivedAt).Milliseconds(), 10))
 	bridge := s.bridge.WithStartAuthorization("standalone", 0).
-		WithStartDeadline(queueStarted.Add(s.admission.limits.Wait)).WithIsolatedReplay()
-	bridge.WithCredentials(fixed{token: token, account: account}).ServeHTTP(w, r.WithContext(ctx))
+		WithStartDeadline(startDeadline).WithIsolatedReplay()
+	request := r.WithContext(ctx)
+	request.Body = proxy.NewBufferedResponsesBody(body.data, body.release)
+	bridge.WithCredentials(fixed{token: token, account: account}).ServeHTTP(w, request)
+}
+
+func (s *StandaloneHandler) failAdmission(w http.ResponseWriter, ctx context.Context, err error) {
+	switch {
+	case errors.Is(err, errDraining) || s.ctx.Err() != nil || s.admission.serviceContext.Err() != nil:
+		fail(w, http.StatusServiceUnavailable, "bps_gateway_draining")
+	case errors.Is(err, errQueueFull):
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "bps_queue_full")
+	case ctx.Err() != nil:
+		fail(w, 499, "request_cancelled")
+	default:
+		w.Header().Set("Retry-After", "1")
+		fail(w, http.StatusTooManyRequests, "bps_queue_timeout")
+	}
 }

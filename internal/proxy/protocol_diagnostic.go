@@ -40,6 +40,8 @@ type ProtocolDiagnosticShot struct {
 	Mode                 string           `json:"mode"`
 	HandshakeStatus      int              `json:"handshake_status"`
 	LocalStatus          int              `json:"local_status"`
+	UpstreamCompleted    bool             `json:"upstream_completed"`
+	LocalTerminalEvent   string           `json:"local_terminal_event,omitempty"`
 	Completed            bool             `json:"completed"`
 	TicketReplayed       bool             `json:"ticket_replayed"`
 	RouteCookiesReplayed int              `json:"route_cookies_replayed"`
@@ -131,13 +133,6 @@ func RunProtocolDiagnostic(ctx context.Context, cfg Config, store CredentialSour
 	}
 	switch options.ReasoningEffort {
 	case "none", "low", "medium", "high", "xhigh":
-	case "max":
-		// Keep legacy diagnostic inputs unchanged: only the explicit GPT-6.2
-		// models transmit max as max rather than remapping it to xhigh.
-		normalized, normalizeErr := basispoints.NormalizeEffortForModel(options.Model, options.ReasoningEffort)
-		if normalizeErr != nil || normalized != "max" {
-			return fail("diagnostic_invalid_effort")
-		}
 	default:
 		return fail("diagnostic_invalid_effort")
 	}
@@ -221,11 +216,19 @@ func RunProtocolDiagnostic(ctx context.Context, cfg Config, store CredentialSour
 		result, ticket, ambiguous, cookies := collector.snapshot()
 		result.Mode, result.TicketReplayed, result.RouteCookiesReplayed = mode, replayed, cookieCount
 		result.LocalStatus, result.DurationMS = writer.status, time.Since(started).Milliseconds()
+		result.LocalTerminalEvent = writer.terminalEvent
+		result.Completed = writer.status == http.StatusOK && result.UpstreamCompleted && writer.terminalEvent == "response.completed"
 		if cancelled {
 			result.Completed, result.Failure = false, "cancelled_or_timed_out"
 		}
-		if writer.status != 200 || !result.Completed {
-			if result.Failure == "" {
+		if !result.Completed {
+			switch {
+			case result.Failure != "":
+			case result.LocalTerminalEvent == "response.failed" || result.LocalTerminalEvent == "response.incomplete" || result.LocalTerminalEvent == "error":
+				result.Failure = "local_stream_failed"
+			case result.UpstreamCompleted && result.LocalTerminalEvent == "":
+				result.Failure = "local_stream_not_completed"
+			default:
 				result.Failure = "request_not_completed"
 			}
 			report.Shots = append(report.Shots, result)
@@ -256,8 +259,13 @@ func RunProtocolDiagnostic(ctx context.Context, cfg Config, store CredentialSour
 }
 
 type diagnosticWriter struct {
-	header http.Header
-	status int
+	header        http.Header
+	status        int
+	terminalEvent string
+	event         string
+	hasData       bool
+	line          [len("event: response.incomplete") + 1]byte
+	lineLen       int
 }
 
 func (w *diagnosticWriter) Header() http.Header { return w.header }
@@ -268,11 +276,50 @@ func (w *diagnosticWriter) WriteHeader(status int) {
 }
 func (w *diagnosticWriter) Write(b []byte) (int, error) {
 	if w.status == 0 {
-		w.status = 200
+		w.status = http.StatusOK
+	}
+	if w.header.Get("Content-Type") != "text/event-stream" {
+		return len(b), nil
+	}
+	// The bridge writes one event name and one compact JSON data line per frame.
+	// Keep only enough bytes to recognize the fixed line prefixes across writes.
+	for remaining := b; len(remaining) > 0; {
+		line, rest, ended := bytes.Cut(remaining, []byte{'\n'})
+		if w.lineLen == 0 && ended {
+			w.observeLine(line)
+		} else {
+			w.lineLen += copy(w.line[w.lineLen:], line)
+			if ended {
+				w.observeLine(w.line[:w.lineLen])
+				clear(w.line[:w.lineLen])
+				w.lineLen = 0
+			}
+		}
+		remaining = rest
 	}
 	return len(b), nil
 }
 func (w *diagnosticWriter) Flush() {}
+
+func (w *diagnosticWriter) observeLine(line []byte) {
+	switch string(line[:min(len(line), len(w.line))]) {
+	case "":
+		if w.hasData && w.event != "" {
+			w.terminalEvent = w.event
+		}
+		w.event, w.hasData = "", false
+	case "event: response.completed":
+		w.event = "response.completed"
+	case "event: response.failed":
+		w.event = "response.failed"
+	case "event: response.incomplete":
+		w.event = "response.incomplete"
+	case "event: error":
+		w.event = "error"
+	default:
+		w.hasData = w.hasData || bytes.HasPrefix(line, []byte("data: "))
+	}
+}
 
 type protocolCollector struct {
 	sync.Mutex
@@ -415,7 +462,7 @@ func (c *protocolCollector) event(raw []byte) {
 func (c *protocolCollector) snapshot() (ProtocolDiagnosticShot, string, bool, []*http.Cookie) {
 	c.Lock()
 	defer c.Unlock()
-	result := ProtocolDiagnosticShot{HandshakeStatus: c.status, Completed: c.complete && !c.failed, HandshakeHeaderNames: append([]string{}, c.headers...), MetadataHeaderNames: append([]string{}, c.metadataHeaders...), Signals: append([]ProtocolSignal{}, c.signals...), EventCounts: map[string]int{}}
+	result := ProtocolDiagnosticShot{HandshakeStatus: c.status, UpstreamCompleted: c.complete && !c.failed, HandshakeHeaderNames: append([]string{}, c.headers...), MetadataHeaderNames: append([]string{}, c.metadataHeaders...), Signals: append([]ProtocolSignal{}, c.signals...), EventCounts: map[string]int{}}
 	for name, count := range c.counts {
 		result.EventCounts[name] = count
 	}

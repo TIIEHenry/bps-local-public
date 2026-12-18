@@ -126,6 +126,51 @@ func TestStartRateCancellationQueueDeadlineAndClose(t *testing.T) {
 	rateCode(t, <-done, "bps_rate_limiter_closed")
 }
 
+type cancelOnHeldDispatch struct {
+	context.Context
+	cancel   context.CancelFunc
+	dispatch <-chan struct{}
+}
+
+func (ctx cancelOnHeldDispatch) Err() error {
+	// This account has one request. An empty gate means its waiter has taken
+	// the permit and is checking cancellation at the commit boundary.
+	if len(ctx.dispatch) == 0 {
+		ctx.cancel()
+	}
+	return ctx.Context.Err()
+}
+
+func TestStartRateRechecksCancellationAfterAcquiringDispatch(t *testing.T) {
+	rates := testStartRates(t, Config{UpstreamRPS: 1}).startRates
+	account := rates.account("cancel-after-dispatch")
+	auth := startAuthorization{id: "single-waiter"}
+	account.mu.Lock()
+	state, err := account.authorization(auth, true)
+	account.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	wrapped := cancelOnHeldDispatch{Context: ctx, cancel: cancel, dispatch: state.dispatch}
+	sent := false
+	err = rates.run(wrapped, "cancel-after-dispatch", auth, time.Time{}, func() error {
+		sent = true
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || sent {
+		t.Errorf("run error = %v, dispatched = %v, want cancellation before dispatch", err, sent)
+	}
+	account.mu.Lock()
+	defer account.mu.Unlock()
+	if len(account.waiters) != 0 || len(account.starts) != 0 || len(state.dispatch) != 1 {
+		t.Errorf("after cancellation: %d waiters, %d starts, %d permits available",
+			len(account.waiters), len(account.starts), len(state.dispatch))
+	}
+}
+
 func TestStartRateSlowDispatchDoesNotPrepayWindow(t *testing.T) {
 	s := testStartRates(t, Config{UpstreamRPS: 1})
 	first := make(chan struct{})
@@ -285,7 +330,7 @@ func TestStartRateProxyClonesShareStateAndLegacySSEWaits(t *testing.T) {
 	s, _ := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
 	})
 	if err := s.ConfigureAccountRate("acct-test", 1, 1); err != nil {
 		t.Fatal(err)
@@ -326,7 +371,7 @@ func TestStartRateLegacySSEDoesNotHoldGateUntilResponseHeaders(t *testing.T) {
 			}
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\"}\n\n")
+		_, _ = io.WriteString(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n")
 	})
 	if err := s.ConfigureAccountRate("acct-test", 10, 1); err != nil {
 		t.Fatal(err)

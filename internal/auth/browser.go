@@ -14,11 +14,14 @@ import (
 )
 
 // BrowserRedirect is the registered BPS browser redirect. It cannot be replaced
-// with a localhost URL. The task-owned browser captures it before delivery.
+// with a localhost URL.
 const BrowserRedirect = "https://bps.openai.com/basispoints/extension/360590d7-f8f9-4d88-bf75-0edfe0a4b9f3/auth/callback"
 
-// NewBrowserClient keeps the token exchange on the same explicit proxy policy
-// as the task-owned browser. With no proxy, both connect directly.
+// MaxBrowserCallbackBytes bounds both manual input and callback validation.
+const MaxBrowserCallbackBytes = 16 << 10
+
+// NewBrowserClient uses the configured proxy for token exchange, or connects
+// directly. A user-managed browser has its own network settings.
 func NewBrowserClient(proxyAddress string) (*DeviceClient, error) {
 	c, err := NewDeviceClient(proxyAddress)
 	if err != nil {
@@ -30,9 +33,9 @@ func NewBrowserClient(proxyAddress string) (*DeviceClient, error) {
 	return c, nil
 }
 
-// LoginBrowser creates an independent authorization. authorize must intercept
-// the registered callback before network delivery and respect the supplied
-// context. No existing browser cookies or credentials are imported.
+// LoginBrowser creates an independent authorization. authorize returns the
+// full callback URL from the isolated browser or the user's manual input.
+// Both paths must respect the supplied context.
 func (c *DeviceClient) LoginBrowser(ctx context.Context, authorize func(context.Context, string) (string, error)) (*DeviceCredentials, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
 	defer cancel()
@@ -75,7 +78,7 @@ func (c *DeviceClient) LoginBrowser(ctx context.Context, authorize func(context.
 
 func browserAuthorizationCode(callback, state string) (string, error) {
 	// Keep malformed callback contents out of errors and logs.
-	if len(callback) > 16<<10 {
+	if len(callback) > MaxBrowserCallbackBytes {
 		return "", errors.New("BPS OAuth callback is too large")
 	}
 	u, err := url.Parse(callback)

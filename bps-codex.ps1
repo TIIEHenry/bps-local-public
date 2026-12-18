@@ -26,6 +26,9 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (([string]$Effort).Trim() -ieq "max") {
+    throw "-Effort max is unsupported by bps-local. Choose xhigh or a lower effort."
+}
 $addr = "127.0.0.1:$Port"
 
 # Windows PowerShell 5.1 does not quote native-command arguments correctly: the

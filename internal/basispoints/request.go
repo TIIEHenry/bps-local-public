@@ -45,15 +45,15 @@ func text(value any) string {
 	return s
 }
 
-// NormalizeEffort preserves the legacy BPS effort mappings. Model-aware callers
-// must use NormalizeEffortForModel so a requested GPT-6.2 max is not lowered.
+// NormalizeEffort applies the legacy BPS aliases for supported effort levels.
 func NormalizeEffort(effort string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(effort)) {
+	normalized := strings.ToLower(strings.TrimSpace(effort))
+	switch normalized {
 	case "", "medium":
 		return "medium", nil
 	case "low", "high":
-		return strings.ToLower(strings.TrimSpace(effort)), nil
-	case "xhigh", "x-high", "extra-high", "extra_high", "max", "ultra":
+		return normalized, nil
+	case "xhigh", "x-high", "extra-high", "extra_high", "ultra":
 		return "xhigh", nil
 	case "none", "minimal":
 		return "low", nil
@@ -62,24 +62,22 @@ func NormalizeEffort(effort string) (string, error) {
 	}
 }
 
-// NormalizeEffortForModel keeps GPT-6.2's explicit max effort on the wire. This
-// describes local translation, not upstream entitlement: BPS may reject a model
-// or effort, and such failures must not trigger a downgrade or model fallback.
-// Unknown models retain legacy behavior and are not blocked by a model catalog.
+// NormalizeEffortForModel validates the selected effort against the model's
+// supported levels. Unknown models use the legacy effort aliases.
 func NormalizeEffortForModel(model, effort string) (string, error) {
 	switch strings.TrimSpace(model) {
 	case "gpt-6.2-astra", "gpt-6.2-sol":
 		switch normalized := strings.ToLower(strings.TrimSpace(effort)); normalized {
 		case "":
 			return "medium", nil
-		case "low", "medium", "high", "xhigh", "max":
+		case "low", "medium", "high", "xhigh":
 			return normalized, nil
 		case "x-high", "extra-high", "extra_high":
 			return "xhigh", nil
 		case "none", "minimal":
 			return "low", nil
 		default:
-			return "", fmt.Errorf("basispoints reasoning effort %q is unsupported for %s; use low, medium, high, xhigh or max", effort, model)
+			return "", fmt.Errorf("basispoints reasoning effort %q is unsupported for %s; use low, medium, high or xhigh", effort, model)
 		}
 	default:
 		return NormalizeEffort(effort)
@@ -154,7 +152,9 @@ func PrepareWithOptions(raw []byte, scope string, replay *ReplayCache, options P
 	}
 	requested := text(source["reasoning_effort"])
 	if reasoning, ok := source["reasoning"].(object); ok {
-		requested = text(reasoning["effort"])
+		if effort, provided := reasoning["effort"].(string); provided {
+			requested = effort
+		}
 		if mode := text(reasoning["mode"]); mode != "" && mode != "standard" {
 			return nil, nil, fmt.Errorf("basispoints does not support reasoning mode %q", mode)
 		}

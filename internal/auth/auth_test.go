@@ -224,13 +224,17 @@ func TestFlatOAuthAndExpiry(t *testing.T) {
 	if string(before) != string(after) {
 		t.Fatal("credentials were modified")
 	}
-	expired := writeAuth(t, map[string]any{"access_token": makeJWT(t, time.Now().Add(-time.Minute), "a", ""), "refresh_token": "must-not-refresh"})
+	expiredAt := time.Now().Add(-time.Minute).Truncate(time.Second)
+	expired := writeAuth(t, map[string]any{"access_token": makeJWT(t, expiredAt, "expired-account", "pro"), "refresh_token": "must-not-refresh"})
 	s, e = Load(expired)
 	if e != nil {
 		t.Fatal(e)
 	}
-	if _, _, e = s.Credentials(); e != ErrExpired {
-		t.Fatalf("expired token error=%v", e)
+	if metadata := s.Metadata(); !metadata.ExpiresAt.Equal(expiredAt) || metadata.AccountID != "expired-account" || metadata.Plan != "pro" {
+		t.Fatalf("metadata unavailable for expired credentials: %+v", metadata)
+	}
+	if token, account, err := s.Credentials(); err != ErrExpired || token != "" || account != "" {
+		t.Fatalf("expired credentials were made available or returned the wrong error: %v", err)
 	}
 }
 

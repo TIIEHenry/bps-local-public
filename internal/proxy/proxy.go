@@ -3,6 +3,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,9 @@ import (
 	"github.com/sunboyzoey/GPT-BPS/internal/basispoints"
 	"github.com/sunboyzoey/GPT-BPS/internal/sanitize"
 )
+
+// MaxRequestBodyBytes bounds incoming Responses request bodies.
+const MaxRequestBodyBytes = 256 << 20
 
 // Config describes how the front end reaches the upstream gateway.
 type Config struct {
@@ -168,6 +172,26 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
+type bufferedResponsesBody struct {
+	bytes.Buffer
+	release func()
+}
+
+// NewBufferedResponsesBody lets the gateway hand off an already-read body.
+// The proxy can use its bytes directly and release the gateway budget after preparation.
+func NewBufferedResponsesBody(body []byte, release func()) io.ReadCloser {
+	return &bufferedResponsesBody{Buffer: *bytes.NewBuffer(body), release: release}
+}
+
+func (b *bufferedResponsesBody) Close() error {
+	if b.release != nil {
+		b.Buffer = bytes.Buffer{}
+		b.release()
+		b.release = nil
+	}
+	return nil
+}
+
 func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	if r.Method != http.MethodPost {
@@ -175,10 +199,23 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 256<<20))
-	if err != nil {
-		s.fail(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
-		return
+	var raw []byte
+	var err error
+	buffered, ok := r.Body.(*bufferedResponsesBody)
+	if ok {
+		defer buffered.Close()
+		raw = buffered.Bytes()
+	} else {
+		raw, err = io.ReadAll(http.MaxBytesReader(w, r.Body, MaxRequestBodyBytes))
+		if err != nil {
+			var limit *http.MaxBytesError
+			if errors.As(err, &limit) {
+				s.fail(w, http.StatusRequestEntityTooLarge, "bps_request_body_too_large", "request body exceeds the size limit")
+				return
+			}
+			s.fail(w, http.StatusBadRequest, "invalid_request_error", "could not read request body")
+			return
+		}
 	}
 
 	if s.cfg.Verbose {
@@ -226,6 +263,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	upstreamBody, bridge, err := basispoints.PrepareWithOptions(raw, scope, s.replay, options)
+	if buffered != nil {
+		_ = buffered.Close()
+	}
 	if err != nil {
 		s.fail(w, http.StatusBadRequest, "basispoints_request_invalid", err.Error())
 		return
@@ -291,11 +331,14 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
 
 	translated := bridge.Stream(upstream)
 	defer translated.Close()
 
-	flusher, _ := w.(http.Flusher)
 	buf := make([]byte, 32<<10)
 	for {
 		n, readErr := translated.Read(buf)

@@ -12,6 +12,8 @@ import (
 
 type protocolError struct{ error }
 
+func (e protocolError) Unwrap() error { return e.error }
+
 type streamBody struct {
 	*io.PipeReader
 	upstream io.ReadCloser
@@ -198,9 +200,14 @@ func (b *Bridge) transform(reader io.Reader, writer io.Writer) error {
 		if errors.Is(err, io.ErrClosedPipe) || !errors.As(err, &invalid) {
 			return err
 		}
+		code := "basispoints_protocol_error"
+		var unsupported *UnsupportedNativeToolError
+		if errors.As(err, &unsupported) {
+			code = "basispoints_unsupported_native_tool"
+		}
 		return emit("response.failed", object{"response": object{
 			"status": "failed", "output": []any{},
-			"error": object{"code": "basispoints_protocol_error", "message": err.Error()},
+			"error": object{"code": code, "message": err.Error()},
 		}})
 	}
 	if !terminal {

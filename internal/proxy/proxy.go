@@ -237,7 +237,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		log.Printf("stripped server tools: %v", removed.RemovedServerTools)
 	}
 
-	options := basispoints.PrepareOptions{SessionID: logicalSessionFor(r)}
+	options := basispoints.PrepareOptions{SessionID: logicalSessionFor(r), RemovedServerTools: removed.RemovedServerTools}
 	upstreamIdentity, hasUpstreamIdentity := upstreamTaskFor(r)
 	if hasUpstreamIdentity {
 		if upstreamIdentity.taskID == "" && upstreamIdentity.turnID == "" {

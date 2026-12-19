@@ -98,9 +98,10 @@ func message(role, content string) object {
 // history/replay scope. SessionID preserves the standalone compatibility path.
 // UpstreamTaskID and UpstreamTurnID are trusted server options, not client fields.
 type PrepareOptions struct {
-	SessionID      string
-	UpstreamTaskID string
-	UpstreamTurnID string
+	SessionID          string
+	UpstreamTaskID     string
+	UpstreamTurnID     string
+	RemovedServerTools []string
 }
 
 func validUpstreamIdentity(value string) bool {
@@ -186,6 +187,11 @@ func PrepareWithOptions(raw []byte, scope string, replay *ReplayCache, options P
 		return nil, nil, err
 	}
 	b := &Bridge{RequestedEffort: requested, Effort: effort, tools: make(map[string]tool), unsupportedTools: make(map[string]bool), structured: structured, replay: replay, scope: scope}
+	for _, kind := range options.RemovedServerTools {
+		if trimmed := strings.TrimSpace(kind); trimmed != "" {
+			b.unsupportedTools[strings.ToLower(trimmed)] = true
+		}
+	}
 	choice := source["tool_choice"]
 	if choice != nil && text(choice) != "auto" && text(choice) != "none" {
 		return nil, nil, fmt.Errorf("basispoints supports tool_choice auto or none only")
@@ -252,7 +258,9 @@ func PrepareWithOptions(raw []byte, scope string, replay *ReplayCache, options P
 	if instructions := text(source["instructions"]); instructions != "" {
 		prologue = append(prologue, message("developer", instructions))
 	}
-	protocol := "This request comes from an external Responses client. Return assistant text. Do not call Excel, Office, workbook or connector tools."
+	protocol := "This request comes from an external Responses client. Return assistant text. " +
+		"There is no live Excel workbook and no connector or other Basispoints-native tool is available. " +
+		"Never call Excel, Office, workbook, connector or tool-discovery tools, including list_connectors and run_officejs; any tool call aborts the response."
 	if len(catalog) > 0 {
 		protocol = "This request comes from an external Responses client. Use only the client tools in the catalog below. " +
 			"There is no live Excel workbook for this request. The proxy intercepts run_officejs as a transport and never executes Office code. " +
@@ -264,6 +272,8 @@ func PrepareWithOptions(raw []byte, scope string, replay *ReplayCache, options P
 			"Never nest run_officejs inside code. Serialize outer native arguments with proper JSON escaping. For FUNCTION envelopes also escape all quotes, backslashes, newline, carriage return and tab characters within JSON string values. " +
 			"Call one client tool at a time, including update_plan through this transport. After receiving its result continue the task; do not repeat completed calls. " +
 			"Tool results replayed under run_officejs are the named client tool's results. When a tool is needed, emit its call in this response instead of only announcing it. " +
+			"Never call connector, tool-discovery, Excel, Office or workbook tools such as list_connectors; they are unavailable and any such call aborts the response without executing. " +
+			"Every emitted tool call must either be native run_officejs exactly as described or address one catalog tool by its exact name. " +
 			"Do not call other native tools or claim that shell, filesystem or workspace access is unavailable when a suitable catalog tool exists. " +
 			"If no tool is needed, answer as assistant text. Client tool catalog:\n" + describeCatalog(catalog) +
 			"\nEnd of catalog. Invoke native run_officejs once. FUNCTION uses a JSON envelope in code. CUSTOM uses the exact codex2api.custom/CATALOG_NAME summary marker and raw input in code. No Office code is executed by the proxy."
@@ -271,7 +281,9 @@ func PrepareWithOptions(raw []byte, scope string, replay *ReplayCache, options P
 	if len(b.unsupportedTools) > 0 {
 		kinds := make([]string, 0, len(b.unsupportedTools))
 		for kind := range b.unsupportedTools {
-			kinds = append(kinds, kind)
+			// Avoid emitting raw hosted-tool identifiers in the prompt; the
+			// upstream request must never contain a forwarded hosted declaration.
+			kinds = append(kinds, strings.ReplaceAll(kind, "_", " "))
 		}
 		sort.Strings(kinds)
 		warning := "Hosted tools unavailable through Basispoints: " + strings.Join(kinds, ", ")

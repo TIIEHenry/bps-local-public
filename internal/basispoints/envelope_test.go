@@ -1,7 +1,11 @@
 package basispoints
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"log"
+	"strings"
 	"testing"
 )
 
@@ -71,6 +75,133 @@ func TestRejectsInexactToolCallWrapper(t *testing.T) {
 				t.Fatalf("invalid expression translated to %v with error %v", item, err)
 			}
 		})
+	}
+}
+
+func TestLogsRejectedNativeTool(t *testing.T) {
+	_, bridge, err := Prepare([]byte(`{"model":"test","input":"fixture","tools":[{"type":"function","name":"lookup"}]}`), "fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	err = bridge.translateResponse(object{"output": []any{
+		object{"type": "function_call", "name": "apply_patch", "call_id": "call_1", "arguments": "{}"},
+	}})
+	if err == nil {
+		t.Fatal("expected error for undeclared native tool")
+	}
+	var unsupported *UnsupportedNativeToolError
+	if !errors.As(err, &unsupported) || unsupported.Name != "apply_patch" || unsupported.Type != "function_call" {
+		t.Fatalf("error = %v, want typed unsupported native tool error", err)
+	}
+	if !strings.Contains(err.Error(), `"apply_patch"`) || !strings.Contains(err.Error(), `type="function_call"`) {
+		t.Fatalf("error = %v, want tool name and type", err)
+	}
+	logged := buf.String()
+	for _, want := range []string{`name="apply_patch"`, `type="function_call"`, `call_id="call_1"`, `catalog=["lookup"]`, "rejected unsupported upstream tool"} {
+		if !strings.Contains(logged, want) {
+			t.Fatalf("log = %q, missing %q", logged, want)
+		}
+	}
+}
+
+func TestLogsTranslationFailureEscapesAndBounds(t *testing.T) {
+	tools := make([]any, 0, 40)
+	tools = append(tools, object{"type": "function", "name": "bad\nname"})
+	for i := 0; i < 40; i++ {
+		tools = append(tools, object{"type": "function", "name": strings.Repeat("t", 60) + string(rune('a'+i%26)) + string(rune('a'+i/26))})
+	}
+	raw, _ := json.Marshal(object{"model": "test", "input": "fixture", "tools": tools})
+	_, bridge, err := Prepare(raw, "fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	longName := "line1\nline2" + strings.Repeat("x", 400)
+	err = bridge.translateResponse(object{"output": []any{
+		object{"type": "function_call", "name": longName, "call_id": "call\n2", "arguments": "{}"},
+	}})
+	if err == nil {
+		t.Fatal("expected error for undeclared native tool")
+	}
+	logged := buf.String()
+	if strings.Count(logged, "\n") != 1 || !strings.HasSuffix(logged, "\n") {
+		t.Fatalf("log injected raw newline: %q", logged)
+	}
+	if len(logged) > 2048 {
+		t.Fatalf("log too large (%d bytes)", len(logged))
+	}
+	if !strings.Contains(logged, "(+") || !strings.Contains(logged, "…") {
+		t.Fatalf("log missing truncation markers: %q", logged)
+	}
+	if !strings.Contains(logged, `name="line1\nline2`) || strings.Contains(logged, longName) {
+		t.Fatalf("tool name not escaped or bounded: %q", logged)
+	}
+}
+
+func TestPromptForbidsConnectorToolsAndReportsRemovedHosted(t *testing.T) {
+	raw, _ := json.Marshal(object{
+		"model": "test", "input": "fixture",
+		"tools": []any{object{"type": "function", "name": "exec"}},
+	})
+	options := PrepareOptions{RemovedServerTools: []string{"web_search", "image_generation"}}
+	prepared, bridge, err := PrepareWithOptions(raw, "fixture", nil, options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body object
+	if err := decode(prepared, &body); err != nil {
+		t.Fatal(err)
+	}
+	var protocol strings.Builder
+	for _, raw := range body["input"].([]any) {
+		item, _ := raw.(object)
+		if text(item["role"]) == "developer" {
+			for _, part := range item["content"].([]any) {
+				protocol.WriteString(text(part.(object)["text"]))
+			}
+		}
+	}
+	for _, want := range []string{"list_connectors", "connector", "web search", "image generation"} {
+		if !strings.Contains(protocol.String(), want) {
+			t.Fatalf("protocol missing %q: %s", want, protocol.String())
+		}
+	}
+	if strings.Contains(protocol.String(), "web_search") {
+		t.Fatalf("protocol leaked raw hosted tool identifier: %s", protocol.String())
+	}
+	if len(bridge.Warnings) == 0 {
+		t.Fatal("removed hosted tools warning missing")
+	}
+	// Without a catalog the same prohibition must still be explicit.
+	prepared, _, err = PrepareWithOptions([]byte(`{"model":"test","input":"fixture"}`), "fixture", nil, PrepareOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plain object
+	if err := decode(prepared, &plain); err != nil {
+		t.Fatal(err)
+	}
+	var first object
+	for _, raw := range plain["input"].([]any) {
+		item, _ := raw.(object)
+		if text(item["role"]) == "developer" {
+			first = item
+			break
+		}
+	}
+	if first == nil {
+		t.Fatal("missing developer protocol message")
+	}
+	texts := first["content"].([]any)
+	if !strings.Contains(text(texts[0].(object)["text"]), "list_connectors") {
+		t.Fatalf("no-catalog protocol missing connector prohibition: %v", texts)
 	}
 }
 

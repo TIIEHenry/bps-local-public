@@ -6,6 +6,30 @@ import (
 	"testing"
 )
 
+func TestUnsupportedNativeToolReportsDedicatedCode(t *testing.T) {
+	_, bridge, err := Prepare([]byte(`{"model":"test","input":"fixture","tools":[{"type":"function","name":"lookup"}]}`), "fixture", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tool = `{"type":"function_call","name":"list_connectors","id":"fc_fixture","call_id":"call_fixture","arguments":"{}"}`
+	upstream := "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" + tool + "]}}\n\n"
+	stream := bridge.Stream(io.NopCloser(strings.NewReader(upstream)))
+	defer stream.Close()
+	data, err := io.ReadAll(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.HasPrefix(got, "event: response.failed\n") ||
+		!strings.Contains(got, `"code":"basispoints_unsupported_native_tool"`) ||
+		!strings.Contains(got, `\"list_connectors\"`) ||
+		!strings.Contains(got, `type=\"function_call\"`) ||
+		strings.Contains(got, "event: response.output_item.done\n") ||
+		strings.Contains(got, "event: response.completed\n") {
+		t.Fatalf("expected dedicated unsupported-tool failure, got %s", got)
+	}
+}
+
 func TestCompletionRequiresTerminalResponse(t *testing.T) {
 	const tool = `{"type":"function_call","name":"lookup","id":"fc_fixture","call_id":"call_fixture","arguments":"{}"}`
 	const pending = "data: " + `{"type":"response.output_item.done","item":` + tool + "}" + "\n\n"

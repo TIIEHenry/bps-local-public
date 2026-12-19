@@ -3,10 +3,52 @@ package basispoints
 import (
 	"container/list"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
+	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
+
+const (
+	maxDiagnosticFieldBytes = 128
+	maxLoggedCatalogEntries = 32
+	maxLoggedCatalogBytes   = 512
+)
+
+// UnsupportedNativeToolError reports an upstream tool call that cannot be
+// relayed to the Responses client. It is never executed.
+type UnsupportedNativeToolError struct {
+	Name        string
+	Type        string
+	CatalogKind string
+	Outside     bool
+}
+
+func (e *UnsupportedNativeToolError) Error() string {
+	name := truncateDiagnostic(e.Name)
+	if e.Outside {
+		return fmt.Sprintf("basispoints returned a tool outside the client's catalog: %q", name)
+	}
+	kind := truncateDiagnostic(e.Type)
+	if e.CatalogKind != "" {
+		return fmt.Sprintf("basispoints returned an unsupported native tool %q (type=%q, catalog kind=%q); no tool was executed", name, kind, truncateDiagnostic(e.CatalogKind))
+	}
+	return fmt.Sprintf("basispoints returned an unsupported native tool %q (type=%q); no tool was executed", name, kind)
+}
+
+func truncateDiagnostic(value string) string {
+	if len(value) <= maxDiagnosticFieldBytes {
+		return value
+	}
+	cut := value[:maxDiagnosticFieldBytes]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + "…"
+}
 
 type tool struct {
 	Name       string
@@ -417,7 +459,7 @@ func (b *Bridge) translateCall(native object) (object, error) {
 	}
 	info, allowed := b.tools[toolName]
 	if !allowed {
-		return nil, fmt.Errorf("basispoints returned a tool outside the client's catalog")
+		return nil, &UnsupportedNativeToolError{Name: toolName, Outside: true}
 	}
 	result, err := b.finishClientToolCall(native, info, envelope, marked)
 	if err != nil {
@@ -444,7 +486,7 @@ func (b *Bridge) translateDirectCatalogCall(native object) (object, error) {
 		}
 	}
 	if !ok {
-		return nil, fmt.Errorf("basispoints returned an unsupported native tool; no tool was executed")
+		return nil, &UnsupportedNativeToolError{Name: name, Type: text(native["type"])}
 	}
 	kind := text(native["type"])
 	var envelope object
@@ -464,7 +506,7 @@ func (b *Bridge) translateDirectCatalogCall(native object) (object, error) {
 		}
 		envelope = object{"name": info.Name, "input": input}
 	default:
-		return nil, fmt.Errorf("basispoints returned an unsupported native tool; no tool was executed")
+		return nil, &UnsupportedNativeToolError{Name: name, Type: kind, CatalogKind: info.Kind}
 	}
 	result, err := b.finishClientToolCall(native, info, envelope, false)
 	if err != nil {
@@ -537,6 +579,49 @@ func (b *Bridge) finishClientToolCall(native object, info tool, envelope object,
 	return result, nil
 }
 
+// catalogLogSummary renders quoted, bounded tool names for diagnostics. Tool
+// names come from the client request and may contain control characters or be
+// arbitrarily long.
+func (b *Bridge) catalogLogSummary() string {
+	names := make([]string, 0, len(b.tools))
+	for name := range b.tools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, len(names))
+	total := 0
+	for _, name := range names {
+		if len(parts) >= maxLoggedCatalogEntries {
+			break
+		}
+		quoted := fmt.Sprintf("%q", truncateDiagnostic(name))
+		if total+len(quoted) > maxLoggedCatalogBytes {
+			break
+		}
+		parts = append(parts, quoted)
+		total += len(quoted)
+	}
+	summary := "[" + strings.Join(parts, ",") + "]"
+	if len(parts) < len(names) {
+		summary += fmt.Sprintf("(+%d more)", len(names)-len(parts))
+	}
+	return summary
+}
+
+func (b *Bridge) logTranslationFailure(item object, err error) {
+	fields := fmt.Sprintf(
+		"name=%q type=%q namespace=%q call_id=%q",
+		truncateDiagnostic(text(item["name"])), truncateDiagnostic(text(item["type"])),
+		truncateDiagnostic(text(item["namespace"])), truncateDiagnostic(text(item["call_id"])),
+	)
+	var unsupported *UnsupportedNativeToolError
+	if errors.As(err, &unsupported) {
+		log.Printf("rejected unsupported upstream tool: %s catalog=%s err=%v", fields, b.catalogLogSummary(), err)
+		return
+	}
+	log.Printf("upstream tool call translation failed: %s err=%v", fields, err)
+}
+
 func (b *Bridge) translateResponse(response object) error {
 	if response == nil {
 		return nil
@@ -547,6 +632,7 @@ func (b *Bridge) translateResponse(response object) error {
 		if isTool(item) {
 			translated, err := b.translateCall(item)
 			if err != nil {
+				b.logTranslationFailure(item, err)
 				return err
 			}
 			output[i] = translated
